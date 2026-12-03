@@ -187,4 +187,26 @@ function M.focus(handle)
   return true, nil
 end
 
+---Send keystrokes to the Kitty preview window without changing focus.
+---@param handle { window_id: string, base?: string[] }?
+---@param text string
+---@return boolean
+function M.send_text(handle, text)
+  if not handle or not handle.window_id or not text or text == "" then
+    return false
+  end
+  local base = handle.base or M.base_cmd()
+  if not base then
+    return false
+  end
+
+  local args = vim.deepcopy(base)
+  table.insert(args, "send-text")
+  table.insert(args, "--match=id:" .. handle.window_id)
+  table.insert(args, text)
+
+  exec.run_async(args)
+  return true
+end
+
 return M

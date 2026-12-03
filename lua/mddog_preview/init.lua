@@ -14,6 +14,9 @@ local M = {}
 ---@field backend table
 ---@field handle any
 ---@field timer uv_timer_t?
+---@field cursor_timer uv_timer_t?
+---@field last_line integer?
+---@field scroll_acc number?
 ---@field augroup integer?
 
 ---@type table<string|integer, MddogPreviewSession>
@@ -66,17 +69,24 @@ local function session_key_for(bufnr)
   return bufnr
 end
 
----@param session MddogPreviewSession
-local function stop_timer(session)
-  if session.timer then
+---@param timer uv_timer_t?
+local function close_timer(timer)
+  if timer then
     pcall(function()
-      session.timer:stop()
-      if not session.timer:is_closing() then
-        session.timer:close()
+      timer:stop()
+      if not timer:is_closing() then
+        timer:close()
       end
     end)
-    session.timer = nil
   end
+end
+
+---@param session MddogPreviewSession
+local function stop_timer(session)
+  close_timer(session.timer)
+  session.timer = nil
+  close_timer(session.cursor_timer)
+  session.cursor_timer = nil
 end
 
 ---@param session MddogPreviewSession
@@ -166,6 +176,113 @@ local function sync_session(session, immediate)
 end
 
 ---@param session MddogPreviewSession
+---@param cur_line integer
+---@param line_count integer
+---@param cfg MddogPreviewConfig
+---@return string?
+local function compute_scroll_payload(session, cur_line, line_count, cfg)
+  if session.last_line == nil then
+    session.last_line = cur_line
+    session.scroll_acc = 0
+    return nil
+  end
+
+  if cur_line == session.last_line then
+    return nil
+  end
+
+  if cur_line <= 1 then
+    session.last_line = 1
+    session.scroll_acc = 0
+    return "g"
+  end
+
+  if line_count > 1 and cur_line >= line_count then
+    session.last_line = line_count
+    session.scroll_acc = 0
+    return "G"
+  end
+
+  local delta = cur_line - session.last_line
+  session.last_line = cur_line
+
+  local raw = (session.scroll_acc or 0) + delta * (cfg.scroll_scale or 1.0)
+  local steps = raw >= 0 and math.floor(raw) or math.ceil(raw)
+  session.scroll_acc = raw - steps
+
+  if steps == 0 then
+    return nil
+  end
+
+  local max_steps = cfg.max_scroll_steps or 80
+  local count = math.min(math.abs(steps), max_steps)
+  return steps > 0 and string.rep("j", count) or string.rep("k", count)
+end
+
+---@param session MddogPreviewSession
+local function flush_cursor_sync(session)
+  local cfg = config.get()
+  if not cfg.scroll_sync then
+    return
+  end
+  if not session.backend or type(session.backend.send_text) ~= "function" then
+    return
+  end
+  if not vim.api.nvim_buf_is_valid(session.bufnr) then
+    return
+  end
+  if vim.api.nvim_get_current_buf() ~= session.bufnr then
+    return
+  end
+
+  local cur_line = vim.api.nvim_win_get_cursor(0)[1]
+  local line_count = vim.api.nvim_buf_line_count(session.bufnr)
+  local payload = compute_scroll_payload(session, cur_line, line_count, cfg)
+  if payload and payload ~= "" then
+    pcall(session.backend.send_text, session.handle, payload)
+  end
+end
+
+---@param session MddogPreviewSession
+---@param delay_ms? integer
+local function schedule_cursor_sync(session, delay_ms)
+  local cfg = config.get()
+  if not cfg.scroll_sync then
+    return
+  end
+  if not session.backend or type(session.backend.send_text) ~= "function" then
+    return
+  end
+
+  local wait_ms = delay_ms ~= nil and delay_ms or (cfg.cursor_debounce_ms or 50)
+  if wait_ms == 0 then
+    if session.cursor_timer then
+      pcall(function()
+        session.cursor_timer:stop()
+      end)
+    end
+    flush_cursor_sync(session)
+    return
+  end
+
+  if not session.cursor_timer then
+    session.cursor_timer = vim.uv.new_timer()
+  end
+
+  session.cursor_timer:stop()
+  session.cursor_timer:start(
+    wait_ms,
+    0,
+    vim.schedule_wrap(function()
+      if sessions[session.key] ~= session then
+        return
+      end
+      flush_cursor_sync(session)
+    end)
+  )
+end
+
+---@param session MddogPreviewSession
 local function attach_buffer_autocmds(session)
   clear_session_autocmds(session)
 
@@ -200,6 +317,19 @@ local function attach_buffer_autocmds(session)
         buffer = session.bufnr,
         callback = function()
           sync_session(session, true)
+        end,
+      })
+    end
+  end
+
+  if cfg.scroll_sync and session.backend and type(session.backend.send_text) == "function" then
+    local scroll_events = cfg.scroll_sync_events or { "CursorMoved", "CursorMovedI" }
+    if #scroll_events > 0 then
+      vim.api.nvim_create_autocmd(scroll_events, {
+        group = session.augroup,
+        buffer = session.bufnr,
+        callback = function()
+          schedule_cursor_sync(session)
         end,
       })
     end
@@ -310,10 +440,21 @@ function M.start(opts)
   if existing and verify_alive(existing) then
     -- In takeover + shadow mode, reuse the open mddog split without respawning!
     if cfg.instance_mode == "takeover" and existing.is_shadow and is_shadow then
+      local switched = existing.bufnr ~= bufnr
       existing.bufnr = bufnr
       existing.cwd = buffer_cwd(bufnr)
+      if switched then
+        existing.last_line = 1
+        existing.scroll_acc = 0
+      end
       attach_buffer_autocmds(existing)
       sync_session(existing, true)
+      if switched and cfg.scroll_sync and existing.backend and type(existing.backend.send_text) == "function" then
+        pcall(existing.backend.send_text, existing.handle, "g")
+        if vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_win_get_cursor(0)[1] > 1 then
+          schedule_cursor_sync(existing, 120)
+        end
+      end
       if not opts.silent then
         notify("updated preview for " .. (buf_name ~= "" and vim.fs.basename(buf_name) or "[No Name]"))
       end
@@ -374,9 +515,15 @@ function M.start(opts)
     backend_name = backend_name,
     backend = backend,
     handle = handle,
+    last_line = 1,
+    scroll_acc = 0,
   }
   sessions[key] = session
   attach_buffer_autocmds(session)
+
+  if cfg.scroll_sync and vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_win_get_cursor(0)[1] > 1 then
+    schedule_cursor_sync(session, 200)
+  end
 
   if not opts.silent then
     notify(("preview started in %s split (%s)"):format(backend_name, cfg.sync_mode))

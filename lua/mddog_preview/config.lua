@@ -19,6 +19,7 @@ local M = {}
 ---@field close fun(handle: any): boolean, string?
 ---@field is_alive fun(handle: any): boolean
 ---@field focus? fun(handle: any): boolean, string?
+---@field send_text? fun(handle: any, text: string): boolean?, string?
 
 ---@class MddogPreviewSplitOpts
 ---@field backend "auto"|"tmux"|"kitty"|"wezterm"|"custom"
@@ -39,6 +40,11 @@ local M = {}
 ---@field auto_refresh boolean Automatically update preview on buffer edits
 ---@field auto_refresh_events string[] Autocmd events that trigger preview refresh
 ---@field debounce_ms number Debounce delay in milliseconds for buffer edit events
+---@field scroll_sync boolean Follow Neovim cursor movement in the mddog split
+---@field scroll_sync_events string[] Autocmd events that trigger cursor scroll sync
+---@field cursor_debounce_ms number Debounce delay in milliseconds for cursor scroll sync
+---@field scroll_scale number Multiplier for mdd scroll steps per Neovim line moved
+---@field max_scroll_steps integer Maximum j/k steps sent per scroll sync batch
 ---@field follow_buf boolean In "takeover" mode, follow the active markdown buffer on BufEnter
 ---@field filetypes string[] Buffer filetypes followed automatically and matched for preview
 ---@field close_on_exit boolean Close preview splits and temp files on VimLeavePre
@@ -62,6 +68,14 @@ M.defaults = {
     "BufWritePost",
   },
   debounce_ms = 200,
+  scroll_sync = true,
+  scroll_sync_events = {
+    "CursorMoved",
+    "CursorMovedI",
+  },
+  cursor_debounce_ms = 50,
+  scroll_scale = 1.0,
+  max_scroll_steps = 80,
   follow_buf = true,
   filetypes = { "markdown" },
   close_on_exit = true,
@@ -113,6 +127,18 @@ function M.setup(opts)
 
   if type(merged.debounce_ms) ~= "number" or merged.debounce_ms < 0 then
     error("mddog-preview: debounce_ms must be a non-negative number")
+  end
+
+  if type(merged.cursor_debounce_ms) ~= "number" or merged.cursor_debounce_ms < 0 then
+    error("mddog-preview: cursor_debounce_ms must be a non-negative number")
+  end
+
+  if type(merged.scroll_scale) ~= "number" or merged.scroll_scale <= 0 then
+    error("mddog-preview: scroll_scale must be a positive number")
+  end
+
+  if type(merged.max_scroll_steps) ~= "number" or merged.max_scroll_steps < 1 then
+    error("mddog-preview: max_scroll_steps must be >= 1")
   end
 
   M.options = merged

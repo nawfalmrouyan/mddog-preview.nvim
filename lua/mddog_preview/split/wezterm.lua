@@ -125,4 +125,16 @@ function M.focus(handle)
   return true, nil
 end
 
+---Send keystrokes to the WezTerm preview pane without changing focus.
+---@param handle { pane_id: string }?
+---@param text string
+---@return boolean
+function M.send_text(handle, text)
+  if not handle or not handle.pane_id or not text or text == "" then
+    return false
+  end
+  exec.run_async({ "wezterm", "cli", "send-text", "--pane-id", handle.pane_id, "--no-paste", text })
+  return true
+end
+
 return M

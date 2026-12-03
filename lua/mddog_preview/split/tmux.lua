@@ -126,4 +126,16 @@ function M.focus(handle)
   return true, nil
 end
 
+---Send literal keystrokes to the tmux preview pane without changing focus.
+---@param handle { pane_id: string }?
+---@param text string
+---@return boolean
+function M.send_text(handle, text)
+  if not handle or not handle.pane_id or not text or text == "" then
+    return false
+  end
+  exec.run_async({ "tmux", "send-keys", "-t", handle.pane_id, "-l", text })
+  return true
+end
+
 return M

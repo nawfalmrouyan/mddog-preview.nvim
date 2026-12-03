@@ -35,6 +35,19 @@ function M.run(cmd, opts)
   }
 end
 
+---Run an external command asynchronously via `vim.system` without blocking Neovim's UI loop.
+---@param cmd string[]
+---@param opts? { cwd?: string, env?: table<string, string> }
+---@param on_exit? fun(out: vim.SystemCompleted)
+function M.run_async(cmd, opts, on_exit)
+  opts = opts or {}
+  pcall(vim.system, cmd, {
+    text = true,
+    cwd = opts.cwd,
+    env = opts.env,
+  }, on_exit)
+end
+
 ---Check whether an executable is available on PATH.
 ---@param bin string
 ---@return boolean

@@ -160,6 +160,7 @@ end)
 
 test("tmux, kitty, and wezterm backends build expected commands", function()
   local orig_run = exec.run
+  local orig_run_async = exec.run_async
   local orig_exec = exec.executable
   local orig_env = {
     TMUX = vim.env.TMUX,
@@ -170,8 +171,12 @@ test("tmux, kitty, and wezterm backends build expected commands", function()
   }
 
   local recorded = {}
+  local recorded_async = {}
   exec.executable = function()
     return true
+  end
+  exec.run_async = function(cmd)
+    table.insert(recorded_async, cmd)
   end
 
   -- tmux
@@ -196,10 +201,13 @@ test("tmux, kitty, and wezterm backends build expected commands", function()
   })
   assert_true(tmux.is_alive(h_tmux))
   assert_true(tmux.focus(h_tmux))
+  assert_true(tmux.send_text(h_tmux, "jjj"))
+  assert_eq(recorded_async[#recorded_async], { "tmux", "send-keys", "-t", "%9", "-l", "jjj" })
   assert_true(tmux.close(h_tmux))
 
   -- kitty
   recorded = {}
+  recorded_async = {}
   vim.env.KITTY_WINDOW_ID = "7"
   vim.env.KITTY_LISTEN_ON = "unix:/tmp/kitty.sock"
   exec.run = function(cmd)
@@ -221,10 +229,15 @@ test("tmux, kitty, and wezterm backends build expected commands", function()
   })
   assert_true(kitty.is_alive(h_kitty))
   assert_true(kitty.focus(h_kitty))
+  assert_true(kitty.send_text(h_kitty, "kk"))
+  assert_eq(recorded_async[#recorded_async], {
+    "kitten", "@", "--to", "unix:/tmp/kitty.sock", "send-text", "--match=id:42", "kk",
+  })
   assert_true(kitty.close(h_kitty))
 
   -- wezterm
   recorded = {}
+  recorded_async = {}
   vim.env.WEZTERM_PANE = "1"
   exec.run = function(cmd)
     table.insert(recorded, cmd)
@@ -244,9 +257,14 @@ test("tmux, kitty, and wezterm backends build expected commands", function()
   })
   assert_eq(recorded[2], { "wezterm", "cli", "activate-pane", "--pane-id", "1" }, "restores origin pane focus")
   assert_true(wezterm.is_alive(h_wez))
+  assert_true(wezterm.send_text(h_wez, "G"))
+  assert_eq(recorded_async[#recorded_async], {
+    "wezterm", "cli", "send-text", "--pane-id", "88", "--no-paste", "G",
+  })
   assert_true(wezterm.close(h_wez))
 
   exec.run = orig_run
+  exec.run_async = orig_run_async
   exec.executable = orig_exec
   for k, v in pairs(orig_env) do
     vim.env[k] = v
@@ -349,6 +367,104 @@ test("live edit, takeover rebind, dead-pane recovery, and multi cleanup", functi
   vim.api.nvim_buf_delete(buf1, { force = true })
   vim.api.nvim_buf_delete(buf2, { force = true })
   local _ = orig_exec
+end)
+
+test("scroll_sync follows CursorMoved with j/k/g/G and scroll_scale", function()
+  local sent = {}
+  local custom_backend = {
+    open = function()
+      return { id = 1 }
+    end,
+    close = function()
+      return true
+    end,
+    is_alive = function()
+      return true
+    end,
+    send_text = function(_, text)
+      table.insert(sent, text)
+      return true
+    end,
+  }
+
+  mddog.setup({
+    mdd_cmd = "sh",
+    instance_mode = "takeover",
+    sync_mode = "shadow",
+    scroll_sync = true,
+    cursor_debounce_ms = 0,
+    scroll_scale = 1.0,
+    max_scroll_steps = 5,
+    split = { backend = "custom", custom = custom_backend },
+  })
+
+  local lines = {}
+  for i = 1, 20 do
+    lines[i] = "line " .. i
+  end
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, cwd .. "/scroll_test.md")
+  vim.bo[buf].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_set_current_buf(buf)
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+
+  assert_true(mddog.start({ bufnr = buf }))
+
+  -- Move down 3 lines -> "jjj"
+  vim.api.nvim_win_set_cursor(0, { 4, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "jjj", "moving down 3 lines sends jjj")
+
+  -- Horizontal move on same line -> sends nothing
+  local count_before = #sent
+  vim.api.nvim_win_set_cursor(0, { 4, 3 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(#sent, count_before, "horizontal move does not scroll")
+
+  -- Move up 2 lines -> "kk"
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "kk", "moving up 2 lines sends kk")
+
+  -- Large jump down clamped by max_scroll_steps = 5
+  vim.api.nvim_win_set_cursor(0, { 15, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "jjjjj", "large jump clamped to max_scroll_steps")
+
+  -- Jump to last line -> "G"
+  vim.api.nvim_win_set_cursor(0, { 20, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "G", "last line sends G")
+
+  -- Jump to line 1 -> "g"
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "g", "line 1 sends g")
+
+  mddog.stop(buf)
+
+  -- Fractional scroll_scale = 0.5 accumulates remainder
+  sent = {}
+  mddog.setup({
+    mdd_cmd = "sh",
+    instance_mode = "takeover",
+    sync_mode = "shadow",
+    scroll_sync = true,
+    cursor_debounce_ms = 0,
+    scroll_scale = 0.5,
+    split = { backend = "custom", custom = custom_backend },
+  })
+  assert_true(mddog.start({ bufnr = buf }))
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(#sent, 0, "0.5 step accumulates without sending yet")
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[1], "j", "second +1 line completes 1 full step")
+
+  vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
 test("save mode watches real file and BufWipeout cleans up session", function()
