@@ -72,6 +72,7 @@ the box): >lua
     scroll_sync = true,
     scroll_sync_events = { "CursorMoved", "CursorMovedI" },
     cursor_debounce_ms = 50,
+    reload_settle_ms = 80,      -- wait after a shadow write before re-anchoring
     follow_buf = true,
     filetypes = { "markdown" },
     close_on_exit = true,

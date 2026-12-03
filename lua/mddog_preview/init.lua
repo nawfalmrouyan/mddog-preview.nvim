@@ -16,12 +16,19 @@ local M = {}
 ---@field timer uv_timer_t?
 ---@field cursor_timer uv_timer_t?
 ---@field last_line integer?
+---@field shadow_dirty boolean
+---@field force_sync boolean
+---@field last_flush_at number?
 ---@field augroup integer?
 
 ---@type table<string|integer, MddogPreviewSession>
 local sessions = {}
 
 local global_augroup = nil
+
+-- Forward declarations: flushing the shadow file re-anchors the preview, so the
+-- flush path needs to schedule a cursor sync, and the cursor path may flush first.
+local schedule_cursor_sync
 
 ---@param msg string
 ---@param level? integer
@@ -142,7 +149,14 @@ local function sync_session(session, immediate)
 
   local function flush()
     local ok, err = sync.flush_buffer(session.bufnr, session.target_path, cfg)
-    if not ok and err then
+    if ok then
+      session.shadow_dirty = false
+      session.last_flush_at = vim.uv.hrtime() / 1e6
+      -- mddog reloads the file in place and keeps its own reading position. The
+      -- source may have moved under that anchor, so re-seek to the cursor line
+      -- after the reload instead of assuming the preview still matches.
+      schedule_cursor_sync(session, cfg.reload_settle_ms or 80, true)
+    elseif err then
       notify("failed to sync preview: " .. err, vim.log.levels.ERROR)
     end
   end
@@ -176,18 +190,20 @@ end
 
 ---Build a payload that seeks the preview to the text at the cursor line.
 ---@param session MddogPreviewSession
+---@param force? boolean Re-send even when the cursor line is unchanged.
 ---@return string?
-local function compute_scroll_payload(session)
+local function compute_scroll_payload(session, force)
   local cur_line = vim.api.nvim_win_get_cursor(0)[1]
   local line_count = vim.api.nvim_buf_line_count(session.bufnr)
 
-  if session.last_line == cur_line then
+  if not force and session.last_line == cur_line then
     return nil
   end
   session.last_line = cur_line
 
+  -- Home is a single key, so it does not depend on mddog's two-key `gg` prefix.
   if cur_line <= 1 then
-    return "gg"
+    return "\x1b[H"
   end
   if line_count > 1 and cur_line >= line_count then
     return "G"
@@ -196,12 +212,12 @@ local function compute_scroll_payload(session)
   local lines = vim.api.nvim_buf_get_lines(session.bufnr, 0, -1, false)
   local target = sync.locate_line(lines, cur_line)
   if not target then
-    return nil
+    return "\x1b[H"
   end
 
   -- Restart the search from the top so the occurrence index is deterministic,
   -- then clear the search highlight once mddog has jumped.
-  local payload = "gg/" .. target.query .. "\r"
+  local payload = "\x1b[H/" .. target.query .. "\r"
   if target.occurrence > 0 then
     payload = payload .. string.rep("n", target.occurrence)
   end
@@ -209,7 +225,8 @@ local function compute_scroll_payload(session)
 end
 
 ---@param session MddogPreviewSession
-local function flush_cursor_sync(session)
+---@param force? boolean
+local function flush_cursor_sync(session, force)
   local cfg = config.get()
   if not cfg.scroll_sync then
     return
@@ -224,21 +241,49 @@ local function flush_cursor_sync(session)
     return
   end
 
-  local payload = compute_scroll_payload(session)
+  -- Searching text that mddog has not loaded yet finds nothing and leaves the
+  -- preview at the top. Wait for the pending shadow-file write to land instead;
+  -- the flush path re-anchors the cursor once mddog has reloaded.
+  if session.is_shadow and cfg.auto_refresh and session.shadow_dirty then
+    sync_session(session, false)
+    return
+  end
+
+  -- A cursor event can land between the flush and mddog's reload. Do not search
+  -- the old page in that window; retry once the reload has had time to settle.
+  local settle = cfg.reload_settle_ms or 80
+  if session.last_flush_at and settle > 0 then
+    local elapsed = vim.uv.hrtime() / 1e6 - session.last_flush_at
+    local remaining = settle - elapsed
+    if remaining > 0 then
+      schedule_cursor_sync(session, math.ceil(remaining), force)
+      return
+    end
+  end
+
+  local payload = compute_scroll_payload(session, force)
   if payload and payload ~= "" then
-    pcall(session.backend.send_text, session.handle, payload)
+    local ok, sent = pcall(session.backend.send_text, session.handle, payload)
+    if not ok or sent == false then
+      session.last_line = nil
+    end
   end
 end
 
 ---@param session MddogPreviewSession
 ---@param delay_ms? integer
-local function schedule_cursor_sync(session, delay_ms)
+---@param force? boolean Re-send even when the cursor line is unchanged.
+function schedule_cursor_sync(session, delay_ms, force)
   local cfg = config.get()
   if not cfg.scroll_sync then
     return
   end
   if not session.backend or type(session.backend.send_text) ~= "function" then
     return
+  end
+
+  if force then
+    session.force_sync = true
   end
 
   local wait_ms = delay_ms ~= nil and delay_ms or (cfg.cursor_debounce_ms or 50)
@@ -248,7 +293,9 @@ local function schedule_cursor_sync(session, delay_ms)
         session.cursor_timer:stop()
       end)
     end
-    flush_cursor_sync(session)
+    local force_now = session.force_sync
+    session.force_sync = false
+    flush_cursor_sync(session, force_now)
     return
   end
 
@@ -264,7 +311,9 @@ local function schedule_cursor_sync(session, delay_ms)
       if sessions[session.key] ~= session then
         return
       end
-      flush_cursor_sync(session)
+      local force_now = session.force_sync
+      session.force_sync = false
+      flush_cursor_sync(session, force_now)
     end)
   )
 end
@@ -293,6 +342,7 @@ local function attach_buffer_autocmds(session)
         group = session.augroup,
         buffer = session.bufnr,
         callback = function()
+          session.shadow_dirty = true
           sync_session(session, false)
         end,
       })
@@ -303,10 +353,20 @@ local function attach_buffer_autocmds(session)
         group = session.augroup,
         buffer = session.bufnr,
         callback = function()
+          session.shadow_dirty = true
           sync_session(session, true)
         end,
       })
     end
+  elseif not session.is_shadow and cfg.scroll_sync then
+    -- In save mode mddog reloads the real file after :w; re-anchor once it has.
+    vim.api.nvim_create_autocmd("BufWritePost", {
+      group = session.augroup,
+      buffer = session.bufnr,
+      callback = function()
+        schedule_cursor_sync(session, cfg.reload_settle_ms or 80, true)
+      end,
+    })
   end
 
   if cfg.scroll_sync and session.backend and type(session.backend.send_text) == "function" then
@@ -431,16 +491,13 @@ function M.start(opts)
       existing.bufnr = bufnr
       existing.cwd = buffer_cwd(bufnr)
       if switched then
-        existing.last_line = 1
+        existing.last_line = nil
       end
+      existing.shadow_dirty = true
       attach_buffer_autocmds(existing)
+      -- Flushing the new buffer also schedules a forced re-anchor after mddog
+      -- has reloaded, which replaces the old file with the new one at the top.
       sync_session(existing, true)
-      if switched and cfg.scroll_sync and existing.backend and type(existing.backend.send_text) == "function" then
-        pcall(existing.backend.send_text, existing.handle, "gg")
-        if vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_win_get_cursor(0)[1] > 1 then
-          schedule_cursor_sync(existing, 120)
-        end
-      end
       if not opts.silent then
         notify("updated preview for " .. (buf_name ~= "" and vim.fs.basename(buf_name) or "[No Name]"))
       end
@@ -501,13 +558,16 @@ function M.start(opts)
     backend_name = backend_name,
     backend = backend,
     handle = handle,
-    last_line = 1,
+    last_line = nil,
+    shadow_dirty = false,
+    force_sync = false,
+    last_flush_at = nil,
   }
   sessions[key] = session
   attach_buffer_autocmds(session)
 
   if cfg.scroll_sync and vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_win_get_cursor(0)[1] > 1 then
-    schedule_cursor_sync(session, 200)
+    schedule_cursor_sync(session, 200, true)
   end
 
   if not opts.silent then

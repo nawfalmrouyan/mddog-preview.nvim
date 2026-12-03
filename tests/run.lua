@@ -369,7 +369,7 @@ test("live edit, takeover rebind, dead-pane recovery, and multi cleanup", functi
   local _ = orig_exec
 end)
 
-test("scroll_sync seeks the cursor line's text with gg, find, and occurrences", function()
+test("scroll_sync seeks the cursor line's text with Home, find, and occurrences", function()
   local sent = {}
   local custom_backend = {
     open = function()
@@ -413,7 +413,7 @@ test("scroll_sync seeks the cursor line's text with gg, find, and occurrences", 
   -- Move to another line -> restart at the top, find its text, clear highlights
   vim.api.nvim_win_set_cursor(0, { 4, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "gg/line 4\r\27", "moving to line 4 searches for its text")
+  assert_eq(sent[#sent], "\27[H/line 4\r\27", "moving to line 4 searches for its text")
 
   -- Horizontal move on same line -> sends nothing
   local count_before = #sent
@@ -424,22 +424,22 @@ test("scroll_sync seeks the cursor line's text with gg, find, and occurrences", 
   -- Move up -> searches the new line instead of sending k
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "gg/line 2\r\27", "moving up searches for line 2")
+  assert_eq(sent[#sent], "\27[H/line 2\r\27", "moving up searches for line 2")
 
   -- Large jump down -> exact search, no step clamping
   vim.api.nvim_win_set_cursor(0, { 15, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "gg/line 15\r\27", "large jump searches for line 15")
+  assert_eq(sent[#sent], "\27[H/line 15\r\27", "large jump searches for line 15")
 
   -- Jump to last line -> G
   vim.api.nvim_win_set_cursor(0, { 20, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
   assert_eq(sent[#sent], "G", "last line sends G")
 
-  -- Jump to line 1 -> gg
+  -- Jump to line 1 -> Home (single key, no `gg` prefix needed)
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "gg", "line 1 sends gg")
+  assert_eq(sent[#sent], "\27[H", "line 1 sends Home")
 
   mddog.stop(buf)
 
@@ -449,8 +449,66 @@ test("scroll_sync seeks the cursor line's text with gg, find, and occurrences", 
   assert_true(mddog.start({ bufnr = buf }))
   vim.api.nvim_win_set_cursor(0, { 5, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "gg/same text\rnn\27", "third occurrence of repeated text sends two n")
+  assert_eq(sent[#sent], "\27[H/same text\rnn\27", "third occurrence of repeated text sends two n")
 
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+test("scroll_sync flushes stale edits and re-anchors after the reload", function()
+  local sent = {}
+  local custom_backend = {
+    open = function()
+      return { id = 1 }
+    end,
+    close = function()
+      return true
+    end,
+    is_alive = function()
+      return true
+    end,
+    send_text = function(_, text)
+      table.insert(sent, text)
+      return true
+    end,
+  }
+
+  mddog.setup({
+    mdd_cmd = "sh",
+    instance_mode = "takeover",
+    sync_mode = "shadow",
+    scroll_sync = true,
+    cursor_debounce_ms = 0,
+    debounce_ms = 10,
+    reload_settle_ms = 20,
+    split = { backend = "custom", custom = custom_backend },
+  })
+
+  local lines = { "line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8" }
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, cwd .. "/flush_sync_test.md")
+  vim.bo[buf].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_set_current_buf(buf)
+  vim.api.nvim_win_set_cursor(0, { 4, 0 })
+
+  assert_true(mddog.start({ bufnr = buf }))
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "\27[H/line 4\r\27", "initial move searches line 4")
+  sent = {}
+
+  -- Edit the cursor line, then move the cursor before the debounced flush lands.
+  -- The stale search must not run; the flush must re-anchor afterwards.
+  vim.api.nvim_buf_set_lines(buf, 3, 4, false, { "changed line four" })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(#sent, 0, "cursor sync waits for the pending shadow flush")
+
+  assert_true(vim.wait(200, function()
+    return #sent > 0
+  end, 5), "post-flush cursor sync runs")
+  assert_eq(sent[#sent], "\27[H/changed line four\r\27", "re-anchors to the edited line after reload")
+
+  mddog.stop(buf)
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
@@ -494,6 +552,16 @@ test("sync.locate_line derives rendered text and handles fences, images, and mar
   assert_eq(sync.search_query("|---|---|"), nil, "table rules have no searchable text")
   assert_eq(sync.search_query("```"), nil, "fence markers have no searchable text")
   assert_eq(sync.search_query("   "), nil, "blank lines have no searchable text")
+  assert_eq(
+    sync.search_query("Tom &amp; Jerry &mdash; &#65;&#x42;"),
+    "Tom & Jerry — AB",
+    "named and numeric HTML entities match the rendered text"
+  )
+  assert_eq(
+    sync.search_query("a &amp; b", true),
+    "a &amp; b",
+    "code blocks keep entities literal"
+  )
 end)
 
 
@@ -543,6 +611,37 @@ test("save mode watches real file and BufWipeout cleans up session", function()
   assert_eq(mddog.status({ silent = true, bufnr = buf }), nil, "session removed after wipeout")
 
   vim.fn.delete(dir, "rf")
+end)
+
+test("exec.run_async serializes terminal commands", function()
+  local orig_system = vim.system
+  local started = {}
+  local finished = {}
+
+  vim.system = function(cmd, _, on_exit)
+    table.insert(started, cmd[1])
+    vim.defer_fn(function()
+      table.insert(finished, cmd[1])
+      on_exit({ code = 0, stdout = "", stderr = "" })
+    end, cmd[1] == "slow" and 25 or 1)
+    return { pid = 1 }
+  end
+
+  local ok, err = pcall(function()
+    exec.run_async({ "slow" })
+    exec.run_async({ "fast" })
+    assert_eq(started, { "slow" }, "only the first command starts immediately")
+    assert_true(vim.wait(200, function()
+      return #finished == 2
+    end, 5), "both commands finish")
+    assert_eq(started, { "slow", "fast" }, "commands start in queue order")
+    assert_eq(finished, { "slow", "fast" }, "commands finish in queue order")
+  end)
+
+  vim.system = orig_system
+  if not ok then
+    error(err)
+  end
 end)
 
 test("user command completion and healthcheck run cleanly", function()

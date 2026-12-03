@@ -43,6 +43,7 @@ local M = {}
 ---@field scroll_sync boolean Follow Neovim cursor movement in the mddog split
 ---@field scroll_sync_events string[] Autocmd events that trigger cursor scroll sync
 ---@field cursor_debounce_ms number Debounce delay in milliseconds for cursor scroll sync
+---@field reload_settle_ms number Delay after a shadow-file write before re-anchoring the preview
 ---@field follow_buf boolean In "takeover" mode, follow the active markdown buffer on BufEnter
 ---@field filetypes string[] Buffer filetypes followed automatically and matched for preview
 ---@field close_on_exit boolean Close preview splits and temp files on VimLeavePre
@@ -72,6 +73,7 @@ M.defaults = {
     "CursorMovedI",
   },
   cursor_debounce_ms = 50,
+  reload_settle_ms = 80,
   follow_buf = true,
   filetypes = { "markdown" },
   close_on_exit = true,
@@ -127,6 +129,10 @@ function M.setup(opts)
 
   if type(merged.cursor_debounce_ms) ~= "number" or merged.cursor_debounce_ms < 0 then
     error("mddog-preview: cursor_debounce_ms must be a non-negative number")
+  end
+
+  if type(merged.reload_settle_ms) ~= "number" or merged.reload_settle_ms < 0 then
+    error("mddog-preview: reload_settle_ms must be a non-negative number")
   end
 
   M.options = merged

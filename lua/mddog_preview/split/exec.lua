@@ -35,17 +35,54 @@ function M.run(cmd, opts)
   }
 end
 
+local async_queue = {}
+local async_running = false
+
+local function start_next_async()
+  if async_running then
+    return
+  end
+  local item = table.remove(async_queue, 1)
+  if not item then
+    return
+  end
+  async_running = true
+
+  local finished = false
+  local function finish(out)
+    if finished then
+      return
+    end
+    finished = true
+    async_running = false
+    if item.on_exit then
+      pcall(item.on_exit, out)
+    end
+    -- Keep keystroke payloads in order: a later sync must never overtake the
+    -- command before it, or mddog sees half of one payload and half of another.
+    if #async_queue > 0 then
+      vim.schedule(start_next_async)
+    end
+  end
+
+  local ok = pcall(vim.system, item.cmd, {
+    text = true,
+    cwd = item.opts.cwd,
+    env = item.opts.env,
+  }, finish)
+  if not ok then
+    finish({ code = -1, stdout = "", stderr = "failed to start command" })
+  end
+end
+
 ---Run an external command asynchronously via `vim.system` without blocking Neovim's UI loop.
+---Commands are serialized so terminal keystrokes arrive in the order they were queued.
 ---@param cmd string[]
 ---@param opts? { cwd?: string, env?: table<string, string> }
 ---@param on_exit? fun(out: vim.SystemCompleted)
 function M.run_async(cmd, opts, on_exit)
-  opts = opts or {}
-  pcall(vim.system, cmd, {
-    text = true,
-    cwd = opts.cwd,
-    env = opts.env,
-  }, on_exit)
+  table.insert(async_queue, { cmd = cmd, opts = opts or {}, on_exit = on_exit })
+  start_next_async()
 end
 
 ---Check whether an executable is available on PATH.

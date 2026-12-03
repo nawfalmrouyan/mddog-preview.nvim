@@ -21,7 +21,7 @@ To keep Neovim and `mdd` side-by-side while editing live, `mddog-preview.nvim` m
 ## Features
 
 - **Live edit without saving (`sync_mode = "shadow"`)**: Writes debounced buffer edits (`TextChanged`, `TextChangedI`, `InsertLeave`, `BufWritePost`) in-place to a temporary shadow file so `mdd`'s `inotify`/file watcher reloads cleanly without modifying your real file or cluttering `git status`.
-- **Cursor-follow scroll sync (`scroll_sync = true`)**: Tracks `CursorMoved` / `CursorMovedI`, derives the plain text at the cursor line (ignoring Markdown markup), and uses `mdd`'s find prompt to jump to the matching occurrence. This stays accurate through wrapped paragraphs, tables, images, and code blocks—unlike forwarding relative `j` / `k` steps.
+- **Cursor-follow scroll sync (`scroll_sync = true`)**: Tracks `CursorMoved` / `CursorMovedI`, derives the plain text at the cursor line (ignoring Markdown markup), and uses `mdd`'s find prompt to jump to the matching occurrence. Edits are flushed before searching, and the preview is re-anchored to the cursor after every reload, so the two do not drift apart. This stays accurate through wrapped paragraphs, tables, images, and code blocks—unlike forwarding relative `j` / `k` steps.
 - **Relative asset path resolution**: Automatically rewrites relative image/link paths (`./img.png`, `<img src="...">`) in temp shadow files (skipping fenced code blocks and inline code) so local images still render.
 - **Flicker-free `takeover` mode**: One shared preview split follows your active Markdown buffer on `BufEnter` by updating the shared shadow file in place—no pane respawn needed.
 - **`multi` mode**: Optional per-buffer preview splits.
@@ -95,6 +95,7 @@ require("mddog_preview").setup({
     "CursorMovedI",
   },
   cursor_debounce_ms = 50,
+  reload_settle_ms = 80,      -- wait after a shadow write before re-anchoring the preview
   follow_buf = true,          -- in "takeover" mode, follow Markdown buffers on BufEnter
   filetypes = { "markdown" },
   close_on_exit = true,

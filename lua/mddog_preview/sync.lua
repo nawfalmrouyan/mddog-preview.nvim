@@ -173,6 +173,52 @@ function M.rewrite_relative_paths(lines, base_dir)
   return result
 end
 
+---HTML entities mddog decodes while rendering.
+local ENTITIES = {
+  amp = "&",
+  lt = "<",
+  gt = ">",
+  quot = '"',
+  apos = "'",
+  nbsp = " ",
+  copy = "©",
+  reg = "®",
+  rarr = "→",
+  larr = "←",
+  hellip = "…",
+  mdash = "—",
+  ndash = "–",
+}
+
+---Decode the HTML entities mddog renders as text, leaving unknown ones intact.
+---@param segment string
+---@return string
+local function decode_entities(segment)
+  if not segment:find("&", 1, true) then
+    return segment
+  end
+  return (segment:gsub("&([#%w]+);", function(name)
+    local named = ENTITIES[name]
+    if named then
+      return named
+    end
+
+    local code
+    if name:sub(1, 2):lower() == "#x" then
+      code = tonumber(name:sub(3), 16)
+    elseif name:sub(1, 1) == "#" then
+      code = tonumber(name:sub(2), 10)
+    end
+    if code then
+      local ok, char = pcall(vim.fn.nr2char, code)
+      if ok and char ~= "" then
+        return char
+      end
+    end
+    return "&" .. name .. ";"
+  end))
+end
+
 ---Strip Markdown markup from one non-fenced line, keeping the text mddog renders.
 ---@param segment string
 ---@return string
@@ -249,7 +295,7 @@ end
 ---@param in_fence? boolean Whether the line is code-block content.
 ---@return string?
 function M.search_query(line, in_fence)
-  local text = in_fence and line:gsub("\t", " ") or strip_inline_markdown(line)
+  local text = in_fence and line:gsub("\t", " ") or decode_entities(strip_inline_markdown(line))
   -- Keep control characters out of the find prompt.
   text = text:gsub("[%z\1-\31\127]", " ")
   -- mddog's find treats runs of whitespace in a query as equivalent.
