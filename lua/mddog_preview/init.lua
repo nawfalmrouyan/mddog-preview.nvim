@@ -16,7 +16,6 @@ local M = {}
 ---@field timer uv_timer_t?
 ---@field cursor_timer uv_timer_t?
 ---@field last_line integer?
----@field scroll_acc number?
 ---@field augroup integer?
 
 ---@type table<string|integer, MddogPreviewSession>
@@ -175,48 +174,38 @@ local function sync_session(session, immediate)
   )
 end
 
+---Build a payload that seeks the preview to the text at the cursor line.
 ---@param session MddogPreviewSession
----@param cur_line integer
----@param line_count integer
----@param cfg MddogPreviewConfig
 ---@return string?
-local function compute_scroll_payload(session, cur_line, line_count, cfg)
-  if session.last_line == nil then
-    session.last_line = cur_line
-    session.scroll_acc = 0
-    return nil
-  end
+local function compute_scroll_payload(session)
+  local cur_line = vim.api.nvim_win_get_cursor(0)[1]
+  local line_count = vim.api.nvim_buf_line_count(session.bufnr)
 
-  if cur_line == session.last_line then
+  if session.last_line == cur_line then
     return nil
   end
+  session.last_line = cur_line
 
   if cur_line <= 1 then
-    session.last_line = 1
-    session.scroll_acc = 0
-    return "g"
+    return "gg"
   end
-
   if line_count > 1 and cur_line >= line_count then
-    session.last_line = line_count
-    session.scroll_acc = 0
     return "G"
   end
 
-  local delta = cur_line - session.last_line
-  session.last_line = cur_line
-
-  local raw = (session.scroll_acc or 0) + delta * (cfg.scroll_scale or 1.0)
-  local steps = raw >= 0 and math.floor(raw) or math.ceil(raw)
-  session.scroll_acc = raw - steps
-
-  if steps == 0 then
+  local lines = vim.api.nvim_buf_get_lines(session.bufnr, 0, -1, false)
+  local target = sync.locate_line(lines, cur_line)
+  if not target then
     return nil
   end
 
-  local max_steps = cfg.max_scroll_steps or 80
-  local count = math.min(math.abs(steps), max_steps)
-  return steps > 0 and string.rep("j", count) or string.rep("k", count)
+  -- Restart the search from the top so the occurrence index is deterministic,
+  -- then clear the search highlight once mddog has jumped.
+  local payload = "gg/" .. target.query .. "\r"
+  if target.occurrence > 0 then
+    payload = payload .. string.rep("n", target.occurrence)
+  end
+  return payload .. "\x1b"
 end
 
 ---@param session MddogPreviewSession
@@ -235,9 +224,7 @@ local function flush_cursor_sync(session)
     return
   end
 
-  local cur_line = vim.api.nvim_win_get_cursor(0)[1]
-  local line_count = vim.api.nvim_buf_line_count(session.bufnr)
-  local payload = compute_scroll_payload(session, cur_line, line_count, cfg)
+  local payload = compute_scroll_payload(session)
   if payload and payload ~= "" then
     pcall(session.backend.send_text, session.handle, payload)
   end
@@ -445,12 +432,11 @@ function M.start(opts)
       existing.cwd = buffer_cwd(bufnr)
       if switched then
         existing.last_line = 1
-        existing.scroll_acc = 0
       end
       attach_buffer_autocmds(existing)
       sync_session(existing, true)
       if switched and cfg.scroll_sync and existing.backend and type(existing.backend.send_text) == "function" then
-        pcall(existing.backend.send_text, existing.handle, "g")
+        pcall(existing.backend.send_text, existing.handle, "gg")
         if vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_win_get_cursor(0)[1] > 1 then
           schedule_cursor_sync(existing, 120)
         end
@@ -516,7 +502,6 @@ function M.start(opts)
     backend = backend,
     handle = handle,
     last_line = 1,
-    scroll_acc = 0,
   }
   sessions[key] = session
   attach_buffer_autocmds(session)

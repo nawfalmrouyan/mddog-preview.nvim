@@ -72,8 +72,6 @@ the box): >lua
     scroll_sync = true,
     scroll_sync_events = { "CursorMoved", "CursorMovedI" },
     cursor_debounce_ms = 50,
-    scroll_scale = 1.0,
-    max_scroll_steps = 80,
     follow_buf = true,
     filetypes = { "markdown" },
     close_on_exit = true,

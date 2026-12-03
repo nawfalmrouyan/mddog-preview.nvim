@@ -173,6 +173,226 @@ function M.rewrite_relative_paths(lines, base_dir)
   return result
 end
 
+---Strip Markdown markup from one non-fenced line, keeping the text mddog renders.
+---@param segment string
+---@return string
+local function strip_markup(segment)
+  -- HTML comments are invisible.
+  segment = segment:gsub("<!%-%-.-%-%->", " ")
+  -- Images render as pictures, so their alt text is not on the page.
+  segment = segment:gsub("!%[[^%]]*%]%([^%)]*%)", " ")
+  -- Inline and reference links keep their label.
+  segment = segment:gsub("%[([^%]]*)%]%([^%)]*%)", "%1")
+  segment = segment:gsub("%[([^%]]*)%]%[[^%]]*%]", "%1")
+  -- Autolinks keep the URL.
+  segment = segment:gsub("<(%a[%w+.-]*:[^>]+)>", "%1")
+  -- Other HTML tags are invisible.
+  segment = segment:gsub("<[^>]+>", " ")
+  -- Backslash escapes keep the escaped character.
+  segment = segment:gsub("\\([\\`*_{}%[%]()#+%-%.!>~|])", "%1")
+  -- Footnote definitions drop their marker.
+  segment = segment:gsub("^%s*%[%^[^%]]+%]:%s*", "")
+  -- Block-structure markers at the start of the line.
+  segment = segment:gsub("^%s*#+%s*", "")
+  segment = segment:gsub("^%s*>%s?", "")
+  segment = segment:gsub("^%s*%[!%w+%]%s*", "")
+  segment = segment:gsub("^%s*[%-%*%+]%s+", "")
+  segment = segment:gsub("^%s*%d+[%.)]%s+", "")
+  segment = segment:gsub("^%s*%[[ xX]%]%s*", "")
+  -- Closed ATX headings drop their trailing hashes.
+  segment = segment:gsub("%s+#+%s*$", "")
+  -- Emphasis markers are not rendered.
+  segment = segment:gsub("__([^_]+)__", "%1")
+  segment = segment:gsub("(^|[%s%p])_([^_]+)_([%s%p]|$)", "%1%2%3")
+  segment = segment:gsub("%*+", "")
+  segment = segment:gsub("~~", "")
+  return segment
+end
+
+---Strip Markdown from a line while leaving inline code spans untouched.
+---@param line string
+---@return string
+local function strip_inline_markdown(line)
+  local out = {}
+  local i = 1
+  local len = #line
+
+  while i <= len do
+    local tick_start, tick_end = line:find("`+", i)
+    if not tick_start then
+      table.insert(out, strip_markup(line:sub(i)))
+      break
+    end
+
+    if tick_start > i then
+      table.insert(out, strip_markup(line:sub(i, tick_start - 1)))
+    end
+
+    local fence = line:sub(tick_start, tick_end)
+    local close_start, close_end = line:find(fence, tick_end + 1, true)
+    if not close_start then
+      -- Unclosed inline code: keep the rest as literal text.
+      table.insert(out, line:sub(tick_end + 1))
+      break
+    end
+
+    table.insert(out, line:sub(tick_end + 1, close_start - 1))
+    i = close_end + 1
+  end
+
+  return table.concat(out)
+end
+
+---Return the plain text mddog will render for a source line, or nil when the line
+---has no searchable text (blank lines, fences, images, rules, ...).
+---@param line string
+---@param in_fence? boolean Whether the line is code-block content.
+---@return string?
+function M.search_query(line, in_fence)
+  local text = in_fence and line:gsub("\t", " ") or strip_inline_markdown(line)
+  -- Keep control characters out of the find prompt.
+  text = text:gsub("[%z\1-\31\127]", " ")
+  -- mddog's find treats runs of whitespace in a query as equivalent.
+  text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+
+  if #text < 2 then
+    return nil
+  end
+
+  -- Table cells are separated by tabs in mddog's searchable text, so a query
+  -- containing spaces cannot cross a cell boundary. Use the first non-empty cell.
+  if not in_fence and text:find("|", 1, true) then
+    local cell_query = nil
+    for cell in text:gmatch("[^|]+") do
+      local trimmed = cell:gsub("^%s+", ""):gsub("%s+$", "")
+      if #trimmed >= 2 and not trimmed:match("^[%s%-%*_=+:%.]+$") then
+        cell_query = trimmed
+        break
+      end
+    end
+    text = cell_query or ""
+  end
+
+  -- Markup-only lines such as table rules and horizontal rules have no text.
+  if #text < 2 or text:match("^[%s%-%*_=+|:%.]+$") then
+    return nil
+  end
+  return text:sub(1, 200)
+end
+
+---Count non-overlapping occurrences of `needle` in `haystack`.
+---@param haystack string
+---@param needle string
+---@param case_sensitive boolean
+---@return integer
+local function count_occurrences(haystack, needle, case_sensitive)
+  if needle == "" then
+    return 0
+  end
+  if not case_sensitive then
+    haystack = haystack:lower()
+    needle = needle:lower()
+  end
+
+  local count = 0
+  local pos = 1
+  while true do
+    local first = haystack:find(needle, pos, true)
+    if not first then
+      return count
+    end
+    count = count + 1
+    pos = first + #needle
+  end
+end
+
+---Find the rendered text for `lnum` and its occurrence index on the page.
+---Blank or markup-only lines fall back to the nearest previous searchable line,
+---then the nearest following one.
+---@param lines string[]
+---@param lnum integer 1-based source line number
+---@return { line: integer, query: string, occurrence: integer }?
+function M.locate_line(lines, lnum)
+  if #lines == 0 then
+    return nil
+  end
+  lnum = math.max(1, math.min(lnum, #lines))
+
+  local queries = {}
+  local fence_char = nil
+  local fence_len = 0
+
+  for i, line in ipairs(lines) do
+    local trimmed = line:match("^%s?%s?%s?(.*)$") or line
+    local marker = trimmed:match("^(`+)") or trimmed:match("^(~+)")
+    local query = nil
+
+    if fence_char == nil then
+      if marker and #marker >= 3 then
+        local ch = marker:sub(1, 1)
+        local rest = trimmed:sub(#marker + 1)
+        -- Backtick info strings cannot contain backticks per CommonMark.
+        if ch ~= "`" or not rest:find("`", 1, true) then
+          fence_char = ch
+          fence_len = #marker
+        else
+          query = M.search_query(line, false)
+        end
+      else
+        query = M.search_query(line, false)
+      end
+    else
+      local closes = marker
+        and marker:sub(1, 1) == fence_char
+        and #marker >= fence_len
+        and trimmed:sub(#marker + 1):match("^%s*$")
+      if closes then
+        fence_char = nil
+        fence_len = 0
+      else
+        query = M.search_query(line, true)
+      end
+    end
+
+    queries[i] = query
+  end
+
+  local target = nil
+  if queries[lnum] then
+    target = lnum
+  else
+    for i = lnum - 1, 1, -1 do
+      if queries[i] then
+        target = i
+        break
+      end
+    end
+  end
+  if not target then
+    for i = lnum + 1, #lines do
+      if queries[i] then
+        target = i
+        break
+      end
+    end
+  end
+  if not target then
+    return nil
+  end
+
+  local query = queries[target]
+  local case_sensitive = query:find("%u") ~= nil
+  local occurrence = 0
+  for i = 1, target - 1 do
+    local text = queries[i]
+    if text then
+      occurrence = occurrence + count_occurrences(text, query, case_sensitive)
+    end
+  end
+
+  return { line = target, query = query, occurrence = occurrence }
+end
+
 ---Write `content` in-place to `path` (preserving inode so inotify file watches stay intact).
 ---@param path string
 ---@param content string

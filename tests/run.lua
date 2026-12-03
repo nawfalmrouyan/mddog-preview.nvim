@@ -369,7 +369,7 @@ test("live edit, takeover rebind, dead-pane recovery, and multi cleanup", functi
   local _ = orig_exec
 end)
 
-test("scroll_sync follows CursorMoved with j/k/g/G and scroll_scale", function()
+test("scroll_sync seeks the cursor line's text with gg, find, and occurrences", function()
   local sent = {}
   local custom_backend = {
     open = function()
@@ -393,8 +393,6 @@ test("scroll_sync follows CursorMoved with j/k/g/G and scroll_scale", function()
     sync_mode = "shadow",
     scroll_sync = true,
     cursor_debounce_ms = 0,
-    scroll_scale = 1.0,
-    max_scroll_steps = 5,
     split = { backend = "custom", custom = custom_backend },
   })
 
@@ -412,10 +410,10 @@ test("scroll_sync follows CursorMoved with j/k/g/G and scroll_scale", function()
 
   assert_true(mddog.start({ bufnr = buf }))
 
-  -- Move down 3 lines -> "jjj"
+  -- Move to another line -> restart at the top, find its text, clear highlights
   vim.api.nvim_win_set_cursor(0, { 4, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "jjj", "moving down 3 lines sends jjj")
+  assert_eq(sent[#sent], "gg/line 4\r\27", "moving to line 4 searches for its text")
 
   -- Horizontal move on same line -> sends nothing
   local count_before = #sent
@@ -423,49 +421,81 @@ test("scroll_sync follows CursorMoved with j/k/g/G and scroll_scale", function()
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
   assert_eq(#sent, count_before, "horizontal move does not scroll")
 
-  -- Move up 2 lines -> "kk"
+  -- Move up -> searches the new line instead of sending k
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "kk", "moving up 2 lines sends kk")
+  assert_eq(sent[#sent], "gg/line 2\r\27", "moving up searches for line 2")
 
-  -- Large jump down clamped by max_scroll_steps = 5
+  -- Large jump down -> exact search, no step clamping
   vim.api.nvim_win_set_cursor(0, { 15, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "jjjjj", "large jump clamped to max_scroll_steps")
+  assert_eq(sent[#sent], "gg/line 15\r\27", "large jump searches for line 15")
 
-  -- Jump to last line -> "G"
+  -- Jump to last line -> G
   vim.api.nvim_win_set_cursor(0, { 20, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
   assert_eq(sent[#sent], "G", "last line sends G")
 
-  -- Jump to line 1 -> "g"
+  -- Jump to line 1 -> gg
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "g", "line 1 sends g")
+  assert_eq(sent[#sent], "gg", "line 1 sends gg")
 
   mddog.stop(buf)
 
-  -- Fractional scroll_scale = 0.5 accumulates remainder
+  -- Repeated text advances to the right occurrence with n
   sent = {}
-  mddog.setup({
-    mdd_cmd = "sh",
-    instance_mode = "takeover",
-    sync_mode = "shadow",
-    scroll_sync = true,
-    cursor_debounce_ms = 0,
-    scroll_scale = 0.5,
-    split = { backend = "custom", custom = custom_backend },
-  })
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "same text", "a", "same text", "b", "same text", "end" })
   assert_true(mddog.start({ bufnr = buf }))
-  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_win_set_cursor(0, { 5, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(#sent, 0, "0.5 step accumulates without sending yet")
-  vim.api.nvim_win_set_cursor(0, { 3, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[1], "j", "second +1 line completes 1 full step")
+  assert_eq(sent[#sent], "gg/same text\rnn\27", "third occurrence of repeated text sends two n")
 
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
+
+test("sync.locate_line derives rendered text and handles fences, images, and markup", function()
+  local lines = {
+    "## Hello **world**",
+    "",
+    "```lua",
+    "local x = 1 -- *stars*",
+    "```",
+    "![img](./pic.png)",
+    "1. [link](url) and `code_span`",
+    "| Name | Value |",
+    "|---|---|",
+    "| alpha | beta |",
+  }
+
+  local first = sync.locate_line(lines, 1)
+  assert_eq(first.query, "Hello world", "heading markers and emphasis are stripped")
+  assert_eq(first.line, 1)
+  assert_eq(first.occurrence, 0)
+
+  local blank = sync.locate_line(lines, 2)
+  assert_eq(blank.line, 1, "blank line falls back to the previous searchable line")
+
+  local code = sync.locate_line(lines, 4)
+  assert_eq(code.query, "local x = 1 -- *stars*", "code-block content keeps Markdown punctuation")
+
+  local image = sync.locate_line(lines, 6)
+  assert_eq(image.line, 4, "image-only line falls back past the closing fence")
+
+  local inline = sync.locate_line(lines, 7)
+  assert_eq(inline.query, "link and code_span", "list, link, and inline code render as text")
+
+  local header = sync.locate_line(lines, 8)
+  assert_eq(header.query, "Name", "table rows query one cell instead of crossing tabs")
+
+  local row = sync.locate_line(lines, 10)
+  assert_eq(row.query, "alpha", "table body rows query the first non-empty cell")
+
+  assert_eq(sync.search_query("|---|---|"), nil, "table rules have no searchable text")
+  assert_eq(sync.search_query("```"), nil, "fence markers have no searchable text")
+  assert_eq(sync.search_query("   "), nil, "blank lines have no searchable text")
+end)
+
 
 test("save mode watches real file and BufWipeout cleans up session", function()
   local opened_cmd = nil
