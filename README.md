@@ -40,7 +40,7 @@ Run `:checkhealth mddog_preview` inside Neovim to verify your environment.
 
 ```lua
 {
-  dir = "/home/opal/Projects/mddog-preview.nvim", -- or "your-user/mddog-preview.nvim"
+  "nawfalmrouyan/mddog-preview.nvim",
   cmd = { "MddogPreview" },
   ft = { "markdown" },
   keys = {
