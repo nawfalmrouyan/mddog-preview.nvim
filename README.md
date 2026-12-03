@@ -1,0 +1,115 @@
+# mddog-preview.nvim
+
+Live Markdown preview for Neovim in a terminal split using [qu8n/mddog](https://github.com/qu8n/mddog) (`mdd`), inspired by [selimacerbas/mdkite.nvim](https://github.com/selimacerbas/mdkite.nvim).
+
+Instead of opening a browser window, `mddog-preview.nvim` opens a terminal split running `mdd` alongside Neovim and updates it live as you type—even before saving the buffer.
+
+## Why a terminal split (not `:terminal`)?
+
+`mdd` renders Markdown visually (typography, images, math, Mermaid diagrams) using the **Kitty graphics protocol**. Neovim's built-in `:terminal` buffer (`libvterm`) does not implement the Kitty graphics protocol, so `mdd` exits inside `:terminal`.
+
+To keep Neovim and `mdd` side-by-side while editing live, `mddog-preview.nvim` manages a real terminal/multiplexer split pane and keeps focus in Neovim:
+
+- **tmux** (`tmux >= 3.9` with `allow-passthrough on`)
+- **Kitty** (`kitten @ launch` / `kitty @ launch`)
+- **WezTerm** (`wezterm cli split-pane`)
+- **Custom** (`split.custom` Lua callbacks)
+
+## Features
+
+- **Live edit without saving (`sync_mode = "shadow"`)**: Writes debounced buffer edits (`TextChanged`, `TextChangedI`, `InsertLeave`, `BufWritePost`) in-place to a temporary shadow file so `mdd`'s `inotify`/file watcher reloads cleanly without modifying your real file or cluttering `git status`.
+- **Relative asset path resolution**: Automatically rewrites relative image/link paths (`./img.png`, `<img src="...">`) in temp shadow files (skipping fenced code blocks and inline code) so local images still render.
+- **Flicker-free `takeover` mode**: One shared preview split follows your active Markdown buffer on `BufEnter` by updating the shared shadow file in place—no pane respawn needed.
+- **`multi` mode**: Optional per-buffer preview splits.
+- **`save` mode**: Optional mode where `mdd` watches the real file directly and updates on `:w`.
+- **Clean lifecycle**: Automatically closes preview splits and deletes temp files on `VimLeavePre` and `BufWipeout`.
+
+## Requirements
+
+- Neovim `>= 0.10`
+- [`mdd`](https://github.com/qu8n/mddog) installed and available on `$PATH`
+- One of:
+  - **tmux** `>= 3.9` inside a Kitty-graphics terminal, with `set -g allow-passthrough on` in `~/.tmux.conf`
+  - **Kitty** with `allow_remote_control yes` (or `socket-only` + `listen_on`) in `kitty.conf`
+  - **WezTerm**
+  - Or a custom backend via `split.custom`
+
+Run `:checkhealth mddog_preview` inside Neovim to verify your environment.
+
+## Installation (`lazy.nvim`)
+
+```lua
+{
+  dir = "/home/opal/Projects/mddog-preview.nvim", -- or "your-user/mddog-preview.nvim"
+  cmd = { "MddogPreview" },
+  ft = { "markdown" },
+  keys = {
+    { "<leader>mp", "<cmd>MddogPreview toggle<cr>", desc = "Toggle mddog preview" },
+    { "<leader>mr", "<cmd>MddogPreview refresh<cr>", desc = "Refresh mddog preview" },
+    { "<leader>mf", "<cmd>MddogPreview focus<cr>", desc = "Focus mddog preview split" },
+  },
+  opts = {},
+}
+```
+
+## Commands
+
+| Command | Action |
+| :--- | :--- |
+| `:MddogPreview` / `:MddogPreview start` | Open the preview split (or rebind in `takeover` mode) |
+| `:MddogPreview stop` | Close the active preview split |
+| `:MddogPreview toggle` | Toggle the preview split on or off |
+| `:MddogPreview refresh` | Immediately flush edits to the preview |
+| `:MddogPreview focus` | Move focus to the `mdd` split pane |
+| `:MddogPreview status` | Show backend, sync mode, and watched path |
+| `:MddogPreview stop_all` | Close all active preview splits |
+
+## Configuration
+
+All options below show their default values:
+
+```lua
+require("mddog_preview").setup({
+  mdd_cmd = "mdd",
+  mdd_args = {},
+  instance_mode = "takeover", -- "takeover" | "multi"
+  sync_mode = "shadow",       -- "shadow" (live unsaved edits) | "save" (real file on :w)
+  shadow_dir = "temp",        -- "temp" | "buffer" | "/custom/dir"
+  rewrite_relative_paths = true,
+
+  auto_refresh = true,
+  auto_refresh_events = {
+    "InsertLeave",
+    "TextChanged",
+    "TextChangedI",
+    "BufWritePost",
+  },
+  debounce_ms = 200,
+  follow_buf = true,          -- in "takeover" mode, follow Markdown buffers on BufEnter
+  filetypes = { "markdown" },
+  close_on_exit = true,
+  close_on_buf_delete = true,
+  notify_level = vim.log.levels.INFO,
+
+  split = {
+    backend = "auto",         -- "auto" | "tmux" | "kitty" | "wezterm" | "custom"
+    priority = { "tmux", "kitty", "wezterm" },
+    direction = "right",      -- "right" | "left" | "below" | "above"
+    tmux = {
+      size = "50%",
+      focus = false,
+    },
+    kitty = {
+      location = nil,         -- defaults to vsplit/hsplit/before based on direction
+      bias = nil,
+      focus = false,
+      cmd = nil,              -- override "kitten" or "kitty"
+    },
+    wezterm = {
+      percent = 50,
+      focus = false,
+    },
+    custom = nil,             -- { open = fn(ctx), close = fn(handle), is_alive = fn(handle), focus = fn(handle) }
+  },
+})
+```

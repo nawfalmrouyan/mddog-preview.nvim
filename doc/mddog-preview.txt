@@ -1,0 +1,100 @@
+*mddog-preview.txt*  Live Markdown preview in a terminal split via mddog
+
+==============================================================================
+CONTENTS                                              *mddog-preview-contents*
+
+  1. Introduction ...................... |mddog-preview-intro|
+  2. Requirements ...................... |mddog-preview-requirements|
+  3. Commands .......................... |mddog-preview-commands|
+  4. Configuration ..................... |mddog-preview-config|
+  5. Lua API ........................... |mddog-preview-api|
+
+==============================================================================
+1. INTRODUCTION                                          *mddog-preview-intro*
+
+`mddog-preview.nvim` opens a terminal split running `mdd` (`qu8n/mddog`) right
+next to Neovim and keeps it synced as you live-edit Markdown buffers—without
+needing a browser, Electron, or Node.js.
+
+Because `mdd` renders pages via the Kitty graphics protocol (which Neovim's
+built-in `:terminal` does not implement), `mddog-preview.nvim` opens a real
+terminal split pane using your active multiplexer or terminal emulator
+(`tmux`, `kitty`, `wezterm`, or a custom backend).
+
+==============================================================================
+2. REQUIREMENTS                                  *mddog-preview-requirements*
+
+- Neovim >= 0.10
+- `mdd` (`qu8n/mddog`) on `$PATH`
+- A supported terminal split environment:
+  - `tmux` (>= 3.9 with `allow-passthrough on`) inside a Kitty-protocol
+    terminal, or
+  - `kitty` with `allow_remote_control` enabled, or
+  - `wezterm`, or
+  - a custom `split.custom` backend.
+
+Run `:checkhealth mddog_preview` to verify your setup.
+
+==============================================================================
+3. COMMANDS                                          *mddog-preview-commands*
+
+:MddogPreview [subcommand]                                      *:MddogPreview*
+  Control the live preview split. Subcommands:
+    `start`     Open (or rebind in takeover mode) the preview split (default).
+    `stop`      Close the preview split for the current buffer/session.
+    `toggle`    Toggle the preview split on or off.
+    `refresh`   Flush buffer changes immediately.
+    `status`    Show the active backend, sync mode, and watched path.
+    `focus`     Move terminal focus to the preview split pane.
+    `stop_all`  Close all active preview splits.
+
+==============================================================================
+4. CONFIGURATION                                        *mddog-preview-config*
+
+Call `require("mddog_preview").setup(opts)` (optional; defaults work out of
+the box): >lua
+
+  require("mddog_preview").setup({
+    mdd_cmd = "mdd",
+    mdd_args = {},
+    instance_mode = "takeover", -- "takeover" | "multi"
+    sync_mode = "shadow",       -- "shadow" | "save"
+    shadow_dir = "temp",        -- "temp" | "buffer" | "/custom/dir"
+    rewrite_relative_paths = true,
+    auto_refresh = true,
+    auto_refresh_events = {
+      "InsertLeave",
+      "TextChanged",
+      "TextChangedI",
+      "BufWritePost",
+    },
+    debounce_ms = 200,
+    follow_buf = true,
+    filetypes = { "markdown" },
+    close_on_exit = true,
+    close_on_buf_delete = true,
+    split = {
+      backend = "auto",         -- "auto" | "tmux" | "kitty" | "wezterm" | "custom"
+      priority = { "tmux", "kitty", "wezterm" },
+      direction = "right",      -- "right" | "left" | "below" | "above"
+      tmux = { size = "50%", focus = false },
+      kitty = { location = nil, bias = nil, focus = false, cmd = nil },
+      wezterm = { percent = 50, focus = false },
+      custom = nil,
+    },
+  })
+<
+
+==============================================================================
+5. LUA API                                                *mddog-preview-api*
+
+- `require("mddog_preview").setup(opts)`
+- `require("mddog_preview").start(opts)`
+- `require("mddog_preview").stop(bufnr)`
+- `require("mddog_preview").stop_all()`
+- `require("mddog_preview").toggle(bufnr)`
+- `require("mddog_preview").refresh(bufnr)`
+- `require("mddog_preview").focus(bufnr)`
+- `require("mddog_preview").status(opts)`
+
+vim:tw=78:ts=8:ft=help:norl:

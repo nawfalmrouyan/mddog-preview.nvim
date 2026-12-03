@@ -1,0 +1,424 @@
+local cwd = vim.fn.getcwd()
+vim.opt.runtimepath:prepend(cwd)
+
+local passed = 0
+local failed = 0
+
+local function assert_eq(actual, expected, msg)
+  if not vim.deep_equal(actual, expected) then
+    error(
+      ("%s\n  expected: %s\n  actual:   %s"):format(msg or "assertion failed", vim.inspect(expected), vim.inspect(actual)),
+      2
+    )
+  end
+end
+
+local function assert_true(val, msg)
+  if not val then
+    error(msg or "expected truthy value, got " .. tostring(val), 2)
+  end
+end
+
+local function assert_false(val, msg)
+  if val then
+    error(msg or "expected falsy value, got " .. tostring(val), 2)
+  end
+end
+
+local function test(name, fn)
+  local ok, err = pcall(fn)
+  if ok then
+    passed = passed + 1
+    print(("PASS: %s"):format(name))
+  else
+    failed = failed + 1
+    print(("FAIL: %s\n%s"):format(name, tostring(err)))
+  end
+end
+
+-- Load plugin command script explicitly (simulating runtime plugin/ load)
+dofile(cwd .. "/plugin/mddog_preview.lua")
+
+local config = require("mddog_preview.config")
+local exec = require("mddog_preview.split.exec")
+local split = require("mddog_preview.split")
+local tmux = require("mddog_preview.split.tmux")
+local kitty = require("mddog_preview.split.kitty")
+local wezterm = require("mddog_preview.split.wezterm")
+local sync = require("mddog_preview.sync")
+local mddog = require("mddog_preview")
+
+-- Suppress vim.notify noise during tests while still exercising code paths
+vim.notify = function() end
+
+test("config.setup merges defaults and validates invalid values", function()
+  local cfg = config.setup({
+    debounce_ms = 120,
+    split = { direction = "below", tmux = { size = "40%" } },
+  })
+  assert_eq(cfg.debounce_ms, 120, "debounce_ms overridden")
+  assert_eq(cfg.split.direction, "below", "direction overridden")
+  assert_eq(cfg.split.tmux.size, "40%", "tmux size overridden")
+  assert_eq(cfg.split.tmux.focus, false, "default tmux focus preserved")
+
+  local ok_mode = pcall(config.setup, { instance_mode = "invalid" })
+  assert_false(ok_mode, "invalid instance_mode must error")
+
+  local ok_sync = pcall(config.setup, { sync_mode = "bogus" })
+  assert_false(ok_sync, "invalid sync_mode must error")
+
+  local ok_dir = pcall(config.setup, { split = { direction = "diagonal" } })
+  assert_false(ok_dir, "invalid direction must error")
+
+  config.setup({})
+end)
+
+test("sync.rewrite_relative_paths resolves relative targets outside code", function()
+  local lines = {
+    "![pic](./assets/pic.png)",
+    "[note](sub/other.md#heading)",
+    '<img src="img/logo.svg" alt="logo">',
+    "[web](https://example.com/a.png)",
+    "[anchor](#section)",
+    "[abs](/tmp/file.md)",
+    "`![inline](not_rewritten.png)` and ![real](real.png)",
+    "```markdown",
+    "![fenced](./ignored.png)",
+    "```",
+    "~~~",
+    '<img src="also_ignored.png">',
+    "~~~",
+  }
+
+  local out = sync.rewrite_relative_paths(lines, "/home/user/docs")
+  assert_eq(out[1], "![pic](/home/user/docs/assets/pic.png)", "markdown image")
+  assert_eq(out[2], "[note](/home/user/docs/sub/other.md#heading)", "markdown link with fragment")
+  assert_eq(out[3], '<img src="/home/user/docs/img/logo.svg" alt="logo">', "html img")
+  assert_eq(out[4], "[web](https://example.com/a.png)", "url untouched")
+  assert_eq(out[5], "[anchor](#section)", "anchor untouched")
+  assert_eq(out[6], "[abs](/tmp/file.md)", "absolute path untouched")
+  assert_eq(out[7], "`![inline](not_rewritten.png)` and ![real](/home/user/docs/real.png)", "inline code untouched")
+  assert_eq(out[9], "![fenced](./ignored.png)", "backtick fence untouched")
+  assert_eq(out[12], '<img src="also_ignored.png">', "tilde fence untouched")
+end)
+
+test("sync.write_in_place preserves file inode for inotify watches", function()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  local path = dir .. "/watch.md"
+
+  local ok1, err1 = sync.write_in_place(path, "# First\n")
+  assert_true(ok1, err1)
+  local stat1 = vim.uv.fs_stat(path)
+  assert_true(stat1 ~= nil, "stat1 exists")
+
+  local ok2, err2 = sync.write_in_place(path, "# Second\nMore text\n")
+  assert_true(ok2, err2)
+  local stat2 = vim.uv.fs_stat(path)
+  assert_true(stat2 ~= nil, "stat2 exists")
+  assert_eq(stat2.ino, stat1.ino, "inode must remain identical")
+
+  local content = table.concat(vim.fn.readfile(path), "\n")
+  assert_eq(content, "# Second\nMore text", "content updated cleanly")
+
+  vim.fn.delete(dir, "rf")
+end)
+
+test("split backend priority prefers tmux over kitty when both env vars exist", function()
+  local orig_exec = exec.executable
+  local orig_tmux, orig_tmux_pane = vim.env.TMUX, vim.env.TMUX_PANE
+  local orig_kitty, orig_zellij = vim.env.KITTY_WINDOW_ID, vim.env.ZELLIJ
+
+  exec.executable = function(bin)
+    return bin == "tmux" or bin == "kitten"
+  end
+  vim.env.TMUX = "/tmp/tmux-1000/default,123,0"
+  vim.env.KITTY_WINDOW_ID = "1"
+  vim.env.ZELLIJ = nil
+
+  local cfg = config.setup({})
+  local _, name, err = split.resolve(cfg)
+  assert_eq(err, nil)
+  assert_eq(name, "tmux", "tmux must beat kitty when inside tmux")
+
+  vim.env.TMUX = nil
+  local _, name2 = split.resolve(cfg)
+  assert_eq(name2, "kitty", "falls back to kitty when TMUX is unset")
+
+  vim.env.KITTY_WINDOW_ID = nil
+  vim.env.ZELLIJ = "1"
+  local _, name3, err3 = split.resolve(cfg)
+  assert_eq(name3, nil)
+  assert_true(err3 and err3:match("zellij") ~= nil, "explains zellij limitation")
+
+  exec.executable = orig_exec
+  vim.env.TMUX = orig_tmux
+  vim.env.TMUX_PANE = orig_tmux_pane
+  vim.env.KITTY_WINDOW_ID = orig_kitty
+  vim.env.ZELLIJ = orig_zellij
+end)
+
+test("tmux, kitty, and wezterm backends build expected commands", function()
+  local orig_run = exec.run
+  local orig_exec = exec.executable
+  local orig_env = {
+    TMUX = vim.env.TMUX,
+    TMUX_PANE = vim.env.TMUX_PANE,
+    KITTY_WINDOW_ID = vim.env.KITTY_WINDOW_ID,
+    KITTY_LISTEN_ON = vim.env.KITTY_LISTEN_ON,
+    WEZTERM_PANE = vim.env.WEZTERM_PANE,
+  }
+
+  local recorded = {}
+  exec.executable = function()
+    return true
+  end
+
+  -- tmux
+  vim.env.TMUX = "/tmp/tmux,1,0"
+  vim.env.TMUX_PANE = "%3"
+  exec.run = function(cmd)
+    table.insert(recorded, cmd)
+    if cmd[2] == "split-window" then
+      return { code = 0, stdout = "%9\n", stderr = "" }
+    elseif cmd[2] == "list-panes" then
+      return { code = 0, stdout = "%3\n%9\n", stderr = "" }
+    end
+    return { code = 0, stdout = "", stderr = "" }
+  end
+
+  local cfg = config.setup({ split = { direction = "right", tmux = { size = "45%", focus = false } } })
+  local h_tmux, err_t = tmux.open({ cmd = { "mdd", "/tmp/a.md" }, cwd = "/tmp", title = "mddog: a.md", config = cfg })
+  assert_eq(err_t, nil)
+  assert_eq(h_tmux.pane_id, "%9")
+  assert_eq(recorded[1], {
+    "tmux", "split-window", "-P", "-F", "#{pane_id}", "-d", "-h", "-t", "%3", "-l", "45%", "-c", "/tmp", "mdd", "/tmp/a.md",
+  })
+  assert_true(tmux.is_alive(h_tmux))
+  assert_true(tmux.focus(h_tmux))
+  assert_true(tmux.close(h_tmux))
+
+  -- kitty
+  recorded = {}
+  vim.env.KITTY_WINDOW_ID = "7"
+  vim.env.KITTY_LISTEN_ON = "unix:/tmp/kitty.sock"
+  exec.run = function(cmd)
+    table.insert(recorded, cmd)
+    if vim.tbl_contains(cmd, "launch") then
+      return { code = 0, stdout = "42\n", stderr = "" }
+    elseif vim.tbl_contains(cmd, "ls") then
+      return { code = 0, stdout = '[{"id": 42}]', stderr = "" }
+    end
+    return { code = 0, stdout = "", stderr = "" }
+  end
+
+  local h_kitty, err_k = kitty.open({ cmd = { "mdd", "/tmp/a.md" }, cwd = "/tmp", title = "mddog: a.md", config = cfg })
+  assert_eq(err_k, nil)
+  assert_eq(h_kitty.window_id, "42")
+  assert_eq(recorded[1], {
+    "kitten", "@", "--to", "unix:/tmp/kitty.sock", "launch", "--type=window", "--location=vsplit",
+    "--keep-focus", "--match=window_id:7", "--cwd=/tmp", "--title=mddog: a.md", "mdd", "/tmp/a.md",
+  })
+  assert_true(kitty.is_alive(h_kitty))
+  assert_true(kitty.focus(h_kitty))
+  assert_true(kitty.close(h_kitty))
+
+  -- wezterm
+  recorded = {}
+  vim.env.WEZTERM_PANE = "1"
+  exec.run = function(cmd)
+    table.insert(recorded, cmd)
+    if cmd[3] == "split-pane" then
+      return { code = 0, stdout = "88\n", stderr = "" }
+    elseif cmd[3] == "list" then
+      return { code = 0, stdout = '[{"pane_id": 1}, {"pane_id": 88}]', stderr = "" }
+    end
+    return { code = 0, stdout = "", stderr = "" }
+  end
+
+  local h_wez, err_w = wezterm.open({ cmd = { "mdd", "/tmp/a.md" }, cwd = "/tmp", config = cfg })
+  assert_eq(err_w, nil)
+  assert_eq(h_wez.pane_id, "88")
+  assert_eq(recorded[1], {
+    "wezterm", "cli", "split-pane", "--right", "--percent", "50", "--pane-id", "1", "--cwd", "/tmp", "--", "mdd", "/tmp/a.md",
+  })
+  assert_eq(recorded[2], { "wezterm", "cli", "activate-pane", "--pane-id", "1" }, "restores origin pane focus")
+  assert_true(wezterm.is_alive(h_wez))
+  assert_true(wezterm.close(h_wez))
+
+  exec.run = orig_run
+  exec.executable = orig_exec
+  for k, v in pairs(orig_env) do
+    vim.env[k] = v
+  end
+end)
+
+test("live edit, takeover rebind, dead-pane recovery, and multi cleanup", function()
+  local opens = 0
+  local closes = 0
+  local alive = true
+  local last_handle = nil
+
+  local custom_backend = {
+    open = function(ctx)
+      opens = opens + 1
+      alive = true
+      last_handle = { id = opens, cmd = ctx.cmd }
+      return last_handle
+    end,
+    close = function()
+      closes = closes + 1
+      alive = false
+      return true
+    end,
+    is_alive = function()
+      return alive
+    end,
+    focus = function()
+      return true
+    end,
+  }
+
+  local orig_exec = vim.fn.executable
+  -- Allow mdd executable check to pass regardless of PATH in CI
+  mddog.setup({
+    mdd_cmd = "sh", -- always present on POSIX systems
+    instance_mode = "takeover",
+    sync_mode = "shadow",
+    debounce_ms = 30,
+    split = { backend = "custom", custom = custom_backend },
+  })
+
+  local buf1 = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf1, cwd .. "/note1.md")
+  vim.bo[buf1].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(buf1, 0, -1, false, { "# Title 1", "![img](./pic.png)" })
+  vim.api.nvim_set_current_buf(buf1)
+
+  vim.cmd("MddogPreview start")
+  assert_eq(opens, 1, "opened one split")
+  local st = mddog.status({ silent = true })
+  assert_true(st ~= nil, "session active")
+  local shadow_path = st.target_path
+  local text1 = table.concat(vim.fn.readfile(shadow_path), "\n")
+  assert_eq(text1, "# Title 1\n![img](" .. cwd .. "/pic.png)")
+
+  -- Live edit without saving triggers debounced flush
+  vim.api.nvim_buf_set_lines(buf1, 0, -1, false, { "# Edited Live", "Body" })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf1 })
+  vim.wait(150, function()
+    local lines = vim.fn.readfile(shadow_path)
+    return lines[1] == "# Edited Live"
+  end, 10)
+  assert_eq(vim.fn.readfile(shadow_path)[1], "# Edited Live", "shadow file live-updated")
+
+  -- Switch to second markdown buffer in takeover mode -> reuses same split!
+  local buf2 = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf2, cwd .. "/note2.md")
+  vim.bo[buf2].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(buf2, 0, -1, false, { "# Note 2" })
+  vim.api.nvim_set_current_buf(buf2)
+  assert_eq(opens, 1, "takeover reused existing split on BufEnter")
+  assert_eq(vim.fn.readfile(shadow_path)[1], "# Note 2", "shadow file switched to note2")
+
+  -- Simulate user closing split manually (`q` in mdd), then toggle should reopen cleanly
+  alive = false
+  vim.cmd("MddogPreview toggle")
+  assert_eq(opens, 2, "toggle reopened after manual pane close")
+
+  vim.cmd("MddogPreview stop")
+  assert_eq(closes, 1, "stop closed the split")
+  assert_eq(vim.fn.filereadable(shadow_path), 0, "shadow file cleaned up")
+
+  -- Multi mode test
+  mddog.setup({
+    mdd_cmd = "sh",
+    instance_mode = "multi",
+    sync_mode = "shadow",
+    debounce_ms = 20,
+    split = { backend = "custom", custom = custom_backend },
+  })
+  vim.api.nvim_set_current_buf(buf1)
+  assert_true(mddog.start({ bufnr = buf1 }))
+  vim.api.nvim_set_current_buf(buf2)
+  assert_true(mddog.start({ bufnr = buf2 }))
+  assert_eq(opens, 4, "multi mode opened distinct splits")
+  mddog.stop_all()
+  assert_eq(closes, 3, "stop_all closed both multi splits")
+
+  vim.api.nvim_buf_delete(buf1, { force = true })
+  vim.api.nvim_buf_delete(buf2, { force = true })
+  local _ = orig_exec
+end)
+
+test("save mode watches real file and BufWipeout cleans up session", function()
+  local opened_cmd = nil
+  local closed = 0
+  local alive = true
+
+  local custom_backend = {
+    open = function(ctx)
+      opened_cmd = ctx.cmd
+      alive = true
+      return { id = 1 }
+    end,
+    close = function()
+      closed = closed + 1
+      alive = false
+      return true
+    end,
+    is_alive = function()
+      return alive
+    end,
+  }
+
+  mddog.setup({
+    mdd_cmd = "sh",
+    instance_mode = "takeover",
+    sync_mode = "save",
+    split = { backend = "custom", custom = custom_backend },
+  })
+
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  local real_file = dir .. "/real.md"
+  vim.fn.writefile({ "# Real File" }, real_file)
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, real_file)
+  vim.bo[buf].filetype = "markdown"
+  vim.api.nvim_set_current_buf(buf)
+
+  assert_true(mddog.start({ bufnr = buf }))
+  assert_eq(opened_cmd, { "sh", real_file }, "save mode passes real file path to mdd")
+
+  vim.cmd("bwipeout! " .. buf)
+  assert_eq(closed, 1, "BufWipeout closes preview split")
+  assert_eq(mddog.status({ silent = true, bufnr = buf }), nil, "session removed after wipeout")
+
+  vim.fn.delete(dir, "rf")
+end)
+
+test("user command completion and healthcheck run cleanly", function()
+  local completions = vim.fn.getcompletion("MddogPreview ", "cmdline")
+  assert_true(vim.tbl_contains(completions, "toggle"), "toggle completion present")
+  assert_true(vim.tbl_contains(completions, "refresh"), "refresh completion present")
+
+  local health = require("mddog_preview.health")
+  -- Stub vim.health recorders to verify health.check() executes without error
+  local msgs = {}
+  vim.health = {
+    start = function(s) table.insert(msgs, "start:" .. s) end,
+    ok = function(s) table.insert(msgs, "ok:" .. s) end,
+    info = function(s) table.insert(msgs, "info:" .. s) end,
+    warn = function(s) table.insert(msgs, "warn:" .. s) end,
+    error = function(s) table.insert(msgs, "err:" .. s) end,
+  }
+  health.check()
+  assert_true(#msgs >= 3, "healthcheck emitted diagnostics")
+end)
+
+print(("\nSummary: %d passed, %d failed"):format(passed, failed))
+if failed > 0 then
+  os.exit(1)
+end
