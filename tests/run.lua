@@ -454,6 +454,62 @@ test("scroll_sync seeks the cursor line's text with Home, find, and occurrences"
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test("scroll_sync treats gg as a forced re-anchor even without CursorMoved", function()
+  local sent = {}
+  local custom_backend = {
+    open = function()
+      return { id = 1 }
+    end,
+    close = function()
+      return true
+    end,
+    is_alive = function()
+      return true
+    end,
+    send_text = function(_, text)
+      table.insert(sent, text)
+      return true
+    end,
+  }
+
+  mddog.setup({
+    mdd_cmd = "sh",
+    instance_mode = "takeover",
+    sync_mode = "shadow",
+    scroll_sync = true,
+    cursor_debounce_ms = 0,
+    split = { backend = "custom", custom = custom_backend },
+  })
+
+  local lines = {}
+  for i = 1, 20 do
+    lines[i] = "line " .. i
+  end
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, cwd .. "/gg_sync_test.md")
+  vim.bo[buf].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_set_current_buf(buf)
+  vim.api.nvim_win_set_cursor(0, { 5, 0 })
+  assert_true(mddog.start({ bufnr = buf }))
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "\27[H/line 5\r\27", "initial move searches line 5")
+
+  -- The cursor is already on line 1, so `gg` does not move it and Neovim fires
+  -- no CursorMoved event. The key hook must still force Home.
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  sent = {}
+  vim.api.nvim_feedkeys("gg", "x", false)
+  assert_true(vim.wait(300, function()
+    return #sent > 0
+  end, 5), "gg triggers a forced sync")
+  assert_eq(sent[#sent], "\27[H", "gg re-anchors to the top")
+
+  mddog.stop(buf)
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 test("scroll_sync flushes stale edits and re-anchors after the reload", function()
   local sent = {}
   local custom_backend = {
@@ -562,6 +618,61 @@ test("sync.locate_line derives rendered text and handles fences, images, and mar
     "a &amp; b",
     "code blocks keep entities literal"
   )
+
+  -- Front matter renders as a table of values, not as `key: value` lines.
+  local front_matter = {
+    "---",
+    "title: fmoryooqs",
+    'author: "Jane Doe"',
+    "draft:",
+    "---",
+    "",
+    "# Body",
+  }
+  assert_eq(sync.locate_line(front_matter, 2).query, "fmoryooqs", "front matter queries its value")
+  assert_eq(sync.locate_line(front_matter, 3).query, "Jane Doe", "quoted front matter value")
+  assert_eq(sync.locate_line(front_matter, 4).query, "draft", "empty front matter value falls back to key")
+  assert_eq(sync.locate_line(front_matter, 5).line, 4, "closing front matter anchors to the table")
+
+  -- Footnote references render as bracketed numbers; definitions render at the end.
+  assert_eq(
+    sync.search_query("Footnote ref fnbddbqih[^1]"),
+    "Footnote ref fnbddbqih",
+    "inline footnote marker is not searched literally"
+  )
+  assert_eq(sync.search_query("[^1]: footnote text"), "footnote text", "footnote definition keeps its text")
+  assert_eq(sync.search_query("[ref]: https://example.com"), nil, "reference definitions render nothing")
+
+  -- Inline math renders as glyphs, so a query must not cross it.
+  assert_eq(
+    sync.search_query("Math inline $x^2 + y^2$ m1jqfxceh"),
+    "m1jqfxceh",
+    "inline math picks the text run with the longest word"
+  )
+  assert_eq(sync.search_query("$x^2 + y^2$"), nil, "math with no long literal token has no query")
+  assert_eq(sync.search_query("Price $5 and $10 today"), "Price $5 and $10 today", "currency is not math")
+  assert_eq(sync.math_query("\\frac{a}{b} m2pruttci"), "m2pruttci", "display math uses its literal token")
+  assert_eq(sync.math_query("x^2 + y^2"), nil, "short math glyphs are not a useful query")
+
+  -- Display math and Mermaid fences anchor to nearby searchable content.
+  local blocks = {
+    "$$",
+    "\\frac{a}{b} m2pruttci",
+    "$$",
+    "",
+    "```mermaid",
+    "graph TD",
+    "  A --> B",
+    "```",
+    "",
+    "Tail",
+  }
+  assert_eq(sync.locate_line(blocks, 1).line, 2, "opening $$ anchors to the math below")
+  assert_eq(sync.locate_line(blocks, 2).query, "m2pruttci", "display math queries its literal token")
+  assert_eq(sync.locate_line(blocks, 3).line, 2, "closing $$ anchors to the math above")
+  assert_eq(sync.locate_line(blocks, 5).line, 2, "Mermaid opening anchors above the diagram")
+  assert_eq(sync.locate_line(blocks, 6).line, 2, "Mermaid content anchors above the diagram")
+  assert_eq(sync.locate_line(blocks, 10).query, "Tail", "text after a diagram is still searchable")
 end)
 
 

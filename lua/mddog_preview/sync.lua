@@ -219,6 +219,51 @@ local function decode_entities(segment)
   end))
 end
 
+---Remove inline math, keeping escaped dollars and currency amounts intact.
+---@param segment string
+---@return string
+local function strip_inline_math(segment)
+  if not segment:find("$", 1, true) then
+    return segment
+  end
+  -- Protect escaped dollars so `\$` stays a literal.
+  segment = segment:gsub("\\%$", "\1")
+  -- Display math written inline, then single-dollar math. A dollar with a space
+  -- just inside it is currency, not math, as GitHub renders it.
+  segment = segment:gsub("%$%$(.-)%$%$", function(body)
+    if body:match("^%s") or body:match("%s$") then
+      return "$$" .. body .. "$$"
+    end
+    return "\2"
+  end)
+  segment = segment:gsub("%$(.-)%$", function(body)
+    if body == "" or body:match("^%s") or body:match("%s$") then
+      return "$" .. body .. "$"
+    end
+    return "\2"
+  end)
+  segment = segment:gsub("\1", "\\$")
+  return segment
+end
+
+---Return a searchable token from a math expression, or nil when it has none.
+---mddog lays math out as glyphs: TeX commands, braces, superscripts, and
+---subscripts do not appear in the page text, while literal letters and digits do.
+---@param line string
+---@return string?
+function M.math_query(line)
+  local source = line:gsub("%%.*$", " ")
+  source = source:gsub("\\[a-zA-Z]+%*?", " ")
+  source = source:gsub("[{}%^_]", " ")
+  local best = nil
+  for word in source:gmatch("[%w]+") do
+    if #word >= 3 and (not best or #word > #best) then
+      best = word
+    end
+  end
+  return best
+end
+
 ---Strip Markdown markup from one non-fenced line, keeping the text mddog renders.
 ---@param segment string
 ---@return string
@@ -227,6 +272,12 @@ local function strip_markup(segment)
   segment = segment:gsub("<!%-%-.-%-%->", " ")
   -- Images render as pictures, so their alt text is not on the page.
   segment = segment:gsub("!%[[^%]]*%]%([^%)]*%)", " ")
+  -- Footnote definitions drop their marker before inline references are removed.
+  segment = segment:gsub("^%s*[>%s]*%[%^[^%]]+%]:%s*", "")
+  -- Inline footnote references render as a bracketed number, not `[^label]`.
+  segment = segment:gsub("%[%^[^%]]+%]", " ")
+  -- Math renders as glyphs, not as TeX source.
+  segment = strip_inline_math(segment)
   -- Inline and reference links keep their label.
   segment = segment:gsub("%[([^%]]*)%]%([^%)]*%)", "%1")
   segment = segment:gsub("%[([^%]]*)%]%[[^%]]*%]", "%1")
@@ -235,9 +286,7 @@ local function strip_markup(segment)
   -- Other HTML tags are invisible.
   segment = segment:gsub("<[^>]+>", " ")
   -- Backslash escapes keep the escaped character.
-  segment = segment:gsub("\\([\\`*_{}%[%]()#+%-%.!>~|])", "%1")
-  -- Footnote definitions drop their marker.
-  segment = segment:gsub("^%s*%[%^[^%]]+%]:%s*", "")
+  segment = segment:gsub("\\([\\`*_{}%[%]()#+%-%.!>~|%$])", "%1")
   -- Block-structure markers at the start of the line.
   segment = segment:gsub("^%s*#+%s*", "")
   segment = segment:gsub("^%s*>%s?", "")
@@ -295,11 +344,50 @@ end
 ---@param in_fence? boolean Whether the line is code-block content.
 ---@return string?
 function M.search_query(line, in_fence)
+  if not in_fence then
+    -- A reference link definition renders nothing. Footnote definitions, which
+    -- do render, are handled below.
+    if line:match("^%s*%[[^%]]+%]:%s*%S") and not line:match("^%s*%[%^") then
+      return nil
+    end
+  end
+
   local text = in_fence and line:gsub("\t", " ") or decode_entities(strip_inline_markdown(line))
-  -- Keep control characters out of the find prompt.
-  text = text:gsub("[%z\1-\31\127]", " ")
+  -- Keep control characters out of the find prompt, but keep the math separator
+  -- until the text is split into runs that do not cross the rendered glyphs.
+  text = text:gsub("[%z\1\3-\31\127]", " ")
+
+  if in_fence then
+    text = text:gsub("\2", " ")
+  elseif text:find("\2", 1, true) then
+    -- A query cannot span math: the glyphs sit between the text before and
+    -- after it. Keep the run with the longest word, which is the most likely
+    -- to be distinctive.
+    local best = nil
+    local best_word = -1
+    for segment in (text .. "\2"):gmatch("(.-)\2") do
+      local trimmed = segment:gsub("^%s+", ""):gsub("%s+$", "")
+      local longest = 0
+      for word in trimmed:gmatch("[%w_]+") do
+        if #word > longest then
+          longest = #word
+        end
+      end
+      if #trimmed > 0 and (longest > best_word or (longest == best_word and (not best or #trimmed > #best))) then
+        best = trimmed
+        best_word = longest
+      end
+    end
+    text = best or ""
+  end
+
   -- mddog's find treats runs of whitespace in a query as equivalent.
   text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+
+  -- A line that is only math still has searchable glyph text.
+  if #text < 2 and not in_fence and line:find("$", 1, true) then
+    text = M.math_query(line) or ""
+  end
 
   if #text < 2 then
     return nil
@@ -364,30 +452,72 @@ function M.locate_line(lines, lnum)
   end
   lnum = math.max(1, math.min(lnum, #lines))
 
+  -- YAML front matter renders as a table of key/value rows. Match each line to
+  -- the row it belongs to instead of searching for its literal `key: value` text.
+  local front_matter_end = nil
+  local front_matter_has_key = false
+  if lines[1] and lines[1]:match("^%-%-%-%s*$") then
+    for i = 2, #lines do
+      if lines[i]:match("^%-%-%-%s*$") or lines[i]:match("^%.%.%.%s*$") then
+        front_matter_end = i
+        break
+      end
+      if lines[i]:match("^[^%s#%-][^:]-:") then
+        front_matter_has_key = true
+      end
+    end
+    if not front_matter_has_key then
+      front_matter_end = nil
+    end
+  end
+
+  ---The value cell mddog's front-matter table shows for one YAML line.
+  ---@param line string
+  ---@return string?
+  local function front_matter_query(line)
+    local key, value = line:match("^([^:%s%-][^:]-):%s*(.*)$")
+    if not key then
+      return nil
+    end
+    value = value:gsub("^%s+", ""):gsub("%s+$", "")
+    value = value:gsub('^"(.*)"$', "%1"):gsub("^'(.*)'$", "%1")
+    if #value >= 2 then
+      return value:sub(1, 200)
+    end
+    key = key:gsub("^%s+", ""):gsub("%s+$", "")
+    if #key >= 2 then
+      return key
+    end
+    return nil
+  end
+
   local queries = {}
+  local prefer_next = {}
   local fence_char = nil
   local fence_len = 0
+  local fence_lang = ""
+  local math_fence = false
 
   for i, line in ipairs(lines) do
     local trimmed = line:match("^%s?%s?%s?(.*)$") or line
     local marker = trimmed:match("^(`+)") or trimmed:match("^(~+)")
     local query = nil
 
-    if fence_char == nil then
-      if marker and #marker >= 3 then
-        local ch = marker:sub(1, 1)
-        local rest = trimmed:sub(#marker + 1)
-        -- Backtick info strings cannot contain backticks per CommonMark.
-        if ch ~= "`" or not rest:find("`", 1, true) then
-          fence_char = ch
-          fence_len = #marker
-        else
-          query = M.search_query(line, false)
-        end
-      else
-        query = M.search_query(line, false)
+    if front_matter_end and i < front_matter_end then
+      if i > 1 then
+        -- Lines mddog's reader skips (indented values, list items, comments)
+        -- still belong to the table row above them.
+        query = front_matter_query(line) or queries[i - 1]
       end
-    else
+    elseif front_matter_end and i == front_matter_end then
+      query = nil
+    elseif math_fence then
+      if trimmed:match("^%$%$%s*$") then
+        math_fence = false
+      else
+        query = M.math_query(line)
+      end
+    elseif fence_char ~= nil then
       local closes = marker
         and marker:sub(1, 1) == fence_char
         and #marker >= fence_len
@@ -395,9 +525,34 @@ function M.locate_line(lines, lnum)
       if closes then
         fence_char = nil
         fence_len = 0
+        fence_lang = ""
+      elseif fence_lang == "mermaid" then
+        -- Mermaid renders as a picture, so its source is not searchable.
+        query = nil
+      elseif fence_lang == "math" then
+        query = M.math_query(line)
       else
         query = M.search_query(line, true)
       end
+    elseif trimmed:match("^%$%$%s*$") then
+      math_fence = true
+      prefer_next[i] = true
+    elseif marker and #marker >= 3 then
+      local ch = marker:sub(1, 1)
+      local rest = trimmed:sub(#marker + 1)
+      -- Backtick info strings cannot contain backticks per CommonMark.
+      if ch ~= "`" or not rest:find("`", 1, true) then
+        fence_char = ch
+        fence_len = #marker
+        fence_lang = (rest:match("^%s*([^%s{]*)") or ""):lower()
+        -- A diagram fence has no searchable content, so anchor it to the block
+        -- above rather than jumping past it to the next one.
+        prefer_next[i] = fence_lang ~= "mermaid"
+      else
+        query = M.search_query(line, false)
+      end
+    else
+      query = M.search_query(line, false)
     end
 
     queries[i] = query
@@ -406,7 +561,16 @@ function M.locate_line(lines, lnum)
   local target = nil
   if queries[lnum] then
     target = lnum
-  else
+  elseif prefer_next[lnum] then
+    -- An opening fence or `$$` is best anchored to its first content line.
+    for i = lnum + 1, #lines do
+      if queries[i] then
+        target = i
+        break
+      end
+    end
+  end
+  if not target then
     for i = lnum - 1, 1, -1 do
       if queries[i] then
         target = i

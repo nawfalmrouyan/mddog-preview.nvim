@@ -318,6 +318,54 @@ function schedule_cursor_sync(session, delay_ms, force)
   )
 end
 
+local gg_hook_installed = false
+local last_g_at = nil
+local GG_WINDOW_MS = 1000
+
+---Watch for `gg` so it re-anchors even when the cursor is already on line 1.
+---A CursorMoved event is not enough there: Neovim fires none when the motion
+---does not move the cursor, but the preview may still have drifted.
+local function install_gg_hook()
+  if gg_hook_installed then
+    return
+  end
+  gg_hook_installed = true
+
+  vim.on_key(function(key)
+    if key ~= "g" then
+      last_g_at = nil
+      return
+    end
+    local mode = vim.api.nvim_get_mode().mode
+    if mode:match("^[ictR]") then
+      last_g_at = nil
+      return
+    end
+    local now = vim.uv.hrtime() / 1e6
+    if not last_g_at or now - last_g_at > GG_WINDOW_MS then
+      last_g_at = now
+      return
+    end
+    last_g_at = nil
+
+    local bufnr = vim.api.nvim_get_current_buf()
+    local session = sessions[session_key_for(bufnr)]
+    if not session or session.bufnr ~= bufnr or not config.get().scroll_sync then
+      return
+    end
+
+    -- The key callback runs before `gg` moves the cursor. Let the motion and its
+    -- CursorMoved event land, then force a sync. This also covers the case where
+    -- the cursor was already on line 1 and CursorMoved never fires.
+    vim.defer_fn(function()
+      if sessions[session.key] ~= session then
+        return
+      end
+      schedule_cursor_sync(session, nil, true)
+    end, 10)
+  end)
+end
+
 ---@param session MddogPreviewSession
 local function attach_buffer_autocmds(session)
   clear_session_autocmds(session)
@@ -396,6 +444,7 @@ local function attach_buffer_autocmds(session)
 end
 
 local function ensure_global_autocmds()
+  install_gg_hook()
   if global_augroup then
     return
   end
