@@ -445,7 +445,7 @@ end
 ---then the nearest following one.
 ---@param lines string[]
 ---@param lnum integer 1-based source line number
----@return { line: integer, query: string, occurrence: integer }?
+---@return { line: integer, query: string, occurrence: integer, total: integer }?
 function M.locate_line(lines, lnum)
   if #lines == 0 then
     return nil
@@ -593,14 +593,19 @@ function M.locate_line(lines, lnum)
   local query = queries[target]
   local case_sensitive = query:find("%u") ~= nil
   local occurrence = 0
-  for i = 1, target - 1 do
+  local total = 0
+  for i = 1, #lines do
     local text = queries[i]
     if text then
-      occurrence = occurrence + count_occurrences(text, query, case_sensitive)
+      local count = count_occurrences(text, query, case_sensitive)
+      total = total + count
+      if i < target then
+        occurrence = occurrence + count
+      end
     end
   end
 
-  return { line = target, query = query, occurrence = occurrence }
+  return { line = target, query = query, occurrence = occurrence, total = total }
 end
 
 ---Write `content` in-place to `path` (preserving inode so inotify file watches stay intact).

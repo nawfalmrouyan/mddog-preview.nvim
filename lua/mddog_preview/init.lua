@@ -195,14 +195,48 @@ end
 local function compute_scroll_payload(session, force)
   local cur_line = vim.api.nvim_win_get_cursor(0)[1]
   local line_count = vim.api.nvim_buf_line_count(session.bufnr)
+  local first_sync = session.last_line == nil
 
   if not force and session.last_line == cur_line then
     return nil
   end
   session.last_line = cur_line
 
-  -- Home is a single key, so it does not depend on mddog's two-key `gg` prefix.
+  ---Search for one rendered string. `from_top` restarts from the top so the
+  ---occurrence index is deterministic; a single match does not need that reset.
+  ---@param target { query: string, occurrence: integer }
+  ---@param from_top boolean
+  ---@return string
+  local function seek(target, from_top)
+    local payload = (from_top and "\x1b[H/" or "/") .. target.query .. "\r"
+    if target.occurrence > 0 then
+      payload = payload .. string.rep("n", target.occurrence)
+    end
+    -- Encode Esc as a complete kitty CSI-u sequence. A lone Esc makes mddog
+    -- wait for a possible continuation, which leaves the search highlight on
+    -- screen for a frame on every cursor move.
+    return payload .. "\x1b[27u"
+  end
+
+  -- `gg` goes to the top. Home glides there over ~190 ms, so a scrolled preview
+  -- visibly animates on every `gg`. When line 1 renders text that occurs only
+  -- once, searching for it jumps straight to the first match at the top: no
+  -- glide, and it also re-anchors when the cursor was already on line 1. Fall
+  -- back to Home for duplicate or unsearchable first lines, and for the very
+  -- first sync when mddog may not have rendered the page yet.
   if cur_line <= 1 then
+    if not first_sync then
+      local lines = vim.api.nvim_buf_get_lines(session.bufnr, 0, -1, false)
+      local target = sync.locate_line(lines, 1)
+      -- Only search when the target really sits at the top of the page. A first
+      -- line that is blank, an image, or a diagram may fall back to text far
+      -- below, which must not replace Home's absolute top.
+      local at_top = target and (target.line == 1 or (target.line == 2 and lines[1]:match("^%-%-%-%s*$")))
+      if at_top and target.total == 1 then
+        return seek(target, false)
+      end
+    end
+    -- Home is a single key, so it does not depend on mddog's two-key `gg` prefix.
     return "\x1b[H"
   end
   if line_count > 1 and cur_line >= line_count then
@@ -215,13 +249,11 @@ local function compute_scroll_payload(session, force)
     return "\x1b[H"
   end
 
-  -- Restart the search from the top so the occurrence index is deterministic,
-  -- then clear the search highlight once mddog has jumped.
-  local payload = "\x1b[H/" .. target.query .. "\r"
-  if target.occurrence > 0 then
-    payload = payload .. string.rep("n", target.occurrence)
-  end
-  return payload .. "\x1b"
+  -- A unique query needs no reset to the top: mddog's search picks the only
+  -- match wherever the view is now. Skipping Home avoids a glide to the top on
+  -- every cursor move. Duplicate text still restarts from the top so `n` lands
+  -- on the right occurrence.
+  return seek(target, target.total > 1)
 end
 
 ---@param session MddogPreviewSession

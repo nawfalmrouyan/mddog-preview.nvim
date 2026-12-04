@@ -369,7 +369,7 @@ test("live edit, takeover rebind, dead-pane recovery, and multi cleanup", functi
   local _ = orig_exec
 end)
 
-test("scroll_sync seeks the cursor line's text with Home, find, and occurrences", function()
+test("scroll_sync seeks the cursor line's text with find and occurrences", function()
   local sent = {}
   local custom_backend = {
     open = function()
@@ -410,10 +410,12 @@ test("scroll_sync seeks the cursor line's text with Home, find, and occurrences"
 
   assert_true(mddog.start({ bufnr = buf }))
 
-  -- Move to another line -> restart at the top, find its text, clear highlights
+  -- Move to another line -> find its unique text without resetting the view,
+  -- then clear the highlight. CSI-u Esc is a complete key, so mddog does not
+  -- pause to see whether a sequence follows it.
   vim.api.nvim_win_set_cursor(0, { 4, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "\27[H/line 4\r\27", "moving to line 4 searches for its text")
+  assert_eq(sent[#sent], "/line 4\r\27[27u", "moving to line 4 searches without Home")
 
   -- Horizontal move on same line -> sends nothing
   local count_before = #sent
@@ -422,24 +424,25 @@ test("scroll_sync seeks the cursor line's text with Home, find, and occurrences"
   assert_eq(#sent, count_before, "horizontal move does not scroll")
 
   -- Move up -> searches the new line instead of sending k
-  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "\27[H/line 2\r\27", "moving up searches for line 2")
+  assert_eq(sent[#sent], "/line 3\r\27[27u", "moving up searches for line 3")
 
   -- Large jump down -> exact search, no step clamping
   vim.api.nvim_win_set_cursor(0, { 15, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "\27[H/line 15\r\27", "large jump searches for line 15")
+  assert_eq(sent[#sent], "/line 15\r\27[27u", "large jump searches for line 15")
 
   -- Jump to last line -> G
   vim.api.nvim_win_set_cursor(0, { 20, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
   assert_eq(sent[#sent], "G", "last line sends G")
 
-  -- Jump to line 1 -> Home (single key, no `gg` prefix needed)
+  -- Jump to line 1 with duplicate text -> Home (a unique first line would be
+  -- searched instead, avoiding the glide)
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "\27[H", "line 1 sends Home")
+  assert_eq(sent[#sent], "\27[H", "duplicate line 1 sends Home")
 
   mddog.stop(buf)
 
@@ -449,7 +452,7 @@ test("scroll_sync seeks the cursor line's text with Home, find, and occurrences"
   assert_true(mddog.start({ bufnr = buf }))
   vim.api.nvim_win_set_cursor(0, { 5, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "\27[H/same text\rnn\27", "third occurrence of repeated text sends two n")
+  assert_eq(sent[#sent], "\27[H/same text\rnn\27[27u", "third occurrence restarts at the top and sends two n")
 
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
@@ -494,7 +497,7 @@ test("scroll_sync treats gg as a forced re-anchor even without CursorMoved", fun
   vim.api.nvim_win_set_cursor(0, { 5, 0 })
   assert_true(mddog.start({ bufnr = buf }))
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "\27[H/line 5\r\27", "initial move searches line 5")
+  assert_eq(sent[#sent], "/line 5\r\27[27u", "initial move searches line 5")
 
   -- The cursor is already on line 1, so `gg` does not move it and Neovim fires
   -- no CursorMoved event. The key hook must still force Home.
@@ -505,6 +508,58 @@ test("scroll_sync treats gg as a forced re-anchor even without CursorMoved", fun
     return #sent > 0
   end, 5), "gg triggers a forced sync")
   assert_eq(sent[#sent], "\27[H", "gg re-anchors to the top")
+
+  mddog.stop(buf)
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+test("scroll_sync seeks a unique first line instead of gliding Home on gg", function()
+  local sent = {}
+  local custom_backend = {
+    open = function()
+      return { id = 1 }
+    end,
+    close = function()
+      return true
+    end,
+    is_alive = function()
+      return true
+    end,
+    send_text = function(_, text)
+      table.insert(sent, text)
+      return true
+    end,
+  }
+
+  mddog.setup({
+    mdd_cmd = "sh",
+    instance_mode = "takeover",
+    sync_mode = "shadow",
+    scroll_sync = true,
+    cursor_debounce_ms = 0,
+    split = { backend = "custom", custom = custom_backend },
+  })
+
+  local lines = { "Welcome to the unique top", "alpha body", "beta body", "gamma body" }
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, cwd .. "/gg_unique_test.md")
+  vim.bo[buf].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_set_current_buf(buf)
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  assert_true(mddog.start({ bufnr = buf }))
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  assert_eq(sent[#sent], "/beta body\r\27[27u", "initial move searches line 3")
+
+  -- `gg` forces a re-anchor without a CursorMoved event. A unique first line is
+  -- searched directly so mddog jumps instead of gliding to the top.
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  sent = {}
+  vim.api.nvim_feedkeys("gg", "x", false)
+  assert_true(vim.wait(300, function()
+    return #sent > 0
+  end, 5), "gg triggers a forced sync")
+  assert_eq(sent[#sent], "/Welcome to the unique top\r\27[27u", "gg jumps straight to the unique top line")
 
   mddog.stop(buf)
   vim.api.nvim_buf_delete(buf, { force = true })
@@ -549,7 +604,7 @@ test("scroll_sync flushes stale edits and re-anchors after the reload", function
 
   assert_true(mddog.start({ bufnr = buf }))
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
-  assert_eq(sent[#sent], "\27[H/line 4\r\27", "initial move searches line 4")
+  assert_eq(sent[#sent], "/line 4\r\27[27u", "initial move searches line 4")
   sent = {}
 
   -- Edit the cursor line, then move the cursor before the debounced flush lands.
@@ -562,7 +617,7 @@ test("scroll_sync flushes stale edits and re-anchors after the reload", function
   assert_true(vim.wait(200, function()
     return #sent > 0
   end, 5), "post-flush cursor sync runs")
-  assert_eq(sent[#sent], "\27[H/changed line four\r\27", "re-anchors to the edited line after reload")
+  assert_eq(sent[#sent], "/changed line four\r\27[27u", "re-anchors to the edited line after reload")
 
   mddog.stop(buf)
   vim.api.nvim_buf_delete(buf, { force = true })
@@ -586,6 +641,10 @@ test("sync.locate_line derives rendered text and handles fences, images, and mar
   assert_eq(first.query, "Hello world", "heading markers and emphasis are stripped")
   assert_eq(first.line, 1)
   assert_eq(first.occurrence, 0)
+  assert_eq(first.total, 1, "unique text reports one occurrence")
+
+  local duplicate = { "same text", "", "same text" }
+  assert_eq(sync.locate_line(duplicate, 3).total, 2, "duplicate text counts every occurrence")
 
   local blank = sync.locate_line(lines, 2)
   assert_eq(blank.line, 1, "blank line falls back to the previous searchable line")
