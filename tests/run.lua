@@ -209,6 +209,20 @@ test("tmux, kitty, and wezterm backends build expected commands", function()
   recorded = {}
   recorded_async = {}
   vim.env.KITTY_WINDOW_ID = "7"
+  vim.env.KITTY_LISTEN_ON = nil
+
+  -- Without a socket, `kitten @` would try /dev/tty, which Neovim jobs cannot
+  -- open. Fail early with an actionable message instead of spawning it.
+  local h_nosock, err_nosock = kitty.open({
+    cmd = { "mdd", "/tmp/a.md" },
+    cwd = "/tmp",
+    title = "mddog: a.md",
+    config = cfg,
+  })
+  assert_eq(h_nosock, nil, "kitty.open fails without a listen_on socket")
+  assert_true(err_nosock and err_nosock:match("listen_on") ~= nil, "error explains listen_on requirement")
+  assert_eq(#recorded, 0, "does not invoke kitten when the socket is missing")
+
   vim.env.KITTY_LISTEN_ON = "unix:/tmp/kitty.sock"
   exec.run = function(cmd)
     table.insert(recorded, cmd)

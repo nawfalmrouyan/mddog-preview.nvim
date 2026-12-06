@@ -34,11 +34,24 @@ To keep Neovim and `mdd` side-by-side while editing live, `mddog-preview.nvim` m
 - [`mdd`](https://github.com/qu8n/mddog) installed and available on `$PATH`
 - One of:
   - **tmux** `>= 3.9` inside a Kitty-graphics terminal, with `set -g allow-passthrough on` in `~/.tmux.conf`
-  - **Kitty** with `allow_remote_control yes` (or `socket-only` + `listen_on`) in `kitty.conf`
+  - **Kitty** with remote control on a socket: `allow_remote_control yes` **and**
+    `listen_on unix:@mykitty` in `kitty.conf`
+    (the socket is required: Kitty's `/dev/tty` fallback cannot work from Neovim's background jobs)
   - **WezTerm**
   - Or a custom backend via `split.custom`
 
+Example `~/.config/kitty/kitty.conf` entries for the Kitty backend:
+
+```conf
+allow_remote_control yes
+listen_on unix:@mykitty
+```
+
 Run `:checkhealth mddog_preview` inside Neovim to verify your environment.
+
+If Kitty fails with `Error: open /dev/tty: no such device or address`, the
+`listen_on` socket is missing. Add both lines above, restart Kitty, and restart
+Neovim so `$KITTY_LISTEN_ON` is set.
 
 ## Installation (`lazy.nvim`)
 

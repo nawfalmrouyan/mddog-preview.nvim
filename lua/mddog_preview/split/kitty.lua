@@ -1,5 +1,9 @@
 local exec = require("mddog_preview.split.exec")
 
+local LISTEN_ON_HINT = "kitty remote control needs a socket: set `allow_remote_control yes` and "
+  .. "`listen_on unix:@mykitty` in kitty.conf, then restart kitty. "
+  .. "`allow_remote_control yes` alone falls back to /dev/tty, which Neovim's background jobs cannot open."
+
 local M = {}
 
 M.name = "kitty"
@@ -58,6 +62,13 @@ function M.open(ctx)
   local base = M.base_cmd(ctx.config)
   if not base then
     return nil, "neither `kitten` nor `kitty` executable was found on PATH"
+  end
+
+  -- `kitten @` can talk to kitty over the socket in $KITTY_LISTEN_ON or over
+  -- /dev/tty. Neovim spawns jobs without a controlling terminal, so the tty
+  -- fallback always fails with "open /dev/tty: no such device or address".
+  if not vim.env.KITTY_LISTEN_ON or vim.env.KITTY_LISTEN_ON == "" then
+    return nil, LISTEN_ON_HINT
   end
 
   local cfg = ctx.config.split

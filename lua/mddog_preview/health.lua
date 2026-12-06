@@ -53,19 +53,31 @@ local function check_kitty()
     return
   end
 
-  if vim.env.KITTY_LISTEN_ON and vim.env.KITTY_LISTEN_ON ~= "" then
-    table.insert(cmd, "--to")
-    table.insert(cmd, vim.env.KITTY_LISTEN_ON)
+  if not vim.env.KITTY_LISTEN_ON or vim.env.KITTY_LISTEN_ON == "" then
+    vim.health.warn(
+      "kitty: $KITTY_LISTEN_ON is empty, so remote control would fall back to /dev/tty",
+      {
+        "Neovim's background jobs have no controlling terminal, so `kitten @` fails with:",
+        "  Error: open /dev/tty: no such device or address",
+        "Set BOTH in ~/.config/kitty/kitty.conf, then restart kitty:",
+        "  allow_remote_control yes",
+        "  listen_on unix:@mykitty",
+      }
+    )
+    return
   end
+
+  table.insert(cmd, "--to")
+  table.insert(cmd, vim.env.KITTY_LISTEN_ON)
   table.insert(cmd, "ls")
 
   local res = exec.run(cmd)
   if res.code == 0 then
-    vim.health.ok("kitty: remote control reachable")
+    vim.health.ok("kitty: remote control reachable via " .. vim.env.KITTY_LISTEN_ON)
   else
     vim.health.warn(
       "kitty: remote control check failed: " .. exec.trim(res.stderr),
-      { "Set `allow_remote_control yes` (or `socket-only` with `listen_on`) in kitty.conf" }
+      { "Set `allow_remote_control yes` and `listen_on unix:@mykitty` in kitty.conf, then restart kitty" }
     )
   end
 end

@@ -29,9 +29,15 @@ terminal split pane using your active multiplexer or terminal emulator
 - A supported terminal split environment:
   - `tmux` (>= 3.9 with `allow-passthrough on`) inside a Kitty-protocol
     terminal, or
-  - `kitty` with `allow_remote_control` enabled, or
+  - `kitty` with remote control on a socket: `allow_remote_control yes` **and**
+    `listen_on unix:@mykitty` in `kitty.conf` (the socket is required because
+    `/dev/tty` fallback does not work from Neovim's background jobs), or
   - `wezterm`, or
   - a custom `split.custom` backend.
+
+If Kitty reports `Error: open /dev/tty: no such device or address`, the
+`listen_on` socket is missing. Add both lines above, restart Kitty, and restart
+Neovim so `$KITTY_LISTEN_ON` is set.
 
 Run `:checkhealth mddog_preview` to verify your setup.
 
