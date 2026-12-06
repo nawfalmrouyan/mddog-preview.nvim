@@ -41,6 +41,11 @@ Neovim so `$KITTY_LISTEN_ON` is set.
 
 Run `:checkhealth mddog_preview` to verify your setup.
 
+Neovim can only find a plugin's healthcheck when the plugin is on
+'runtimepath'. If you lazy-load mddog-preview.nvim, run
+`:Lazy load mddog-preview.nvim` (or open a Markdown file) before
+`:checkhealth`, or set `lazy = false` in the plugin spec.
+
 ==============================================================================
 3. COMMANDS                                          *mddog-preview-commands*
 

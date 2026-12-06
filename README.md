@@ -49,6 +49,14 @@ listen_on unix:@mykitty
 
 Run `:checkhealth mddog_preview` inside Neovim to verify your environment.
 
+> [!NOTE]
+> Neovim can only find a plugin's healthcheck when the plugin is on
+> `runtimepath`. If you lazy-load this plugin (`cmd`, `ft`, `keys`, or an
+> event), run `:Lazy load mddog-preview.nvim` (or open a Markdown file) first,
+> otherwise `:checkhealth` reports `No healthcheck found for "mddog_preview"`.
+> The install example below eager-loads the plugin so the healthcheck always
+> works.
+
 If Kitty fails with `Error: open /dev/tty: no such device or address`, the
 `listen_on` socket is missing. Add both lines above, restart Kitty, and restart
 Neovim so `$KITTY_LISTEN_ON` is set.
@@ -58,8 +66,9 @@ Neovim so `$KITTY_LISTEN_ON` is set.
 ```lua
 {
   "nawfalmrouyan/mddog-preview.nvim",
-  cmd = { "MddogPreview" },
-  ft = { "markdown" },
+  -- Eager-load so `:checkhealth mddog_preview` can always find the health
+  -- module; lazy-loaded plugins are not on 'runtimepath' until they load.
+  lazy = false,
   keys = {
     { "<leader>mp", "<cmd>MddogPreview toggle<cr>", desc = "Toggle mddog preview" },
     { "<leader>mr", "<cmd>MddogPreview refresh<cr>", desc = "Refresh mddog preview" },
